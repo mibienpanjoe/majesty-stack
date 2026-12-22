@@ -1,0 +1,3 @@
+#!/bin/sh
+# majesty's own done-gate: the instruction-file budget, which takes no time, then the test suite.
+cd "$(dirname "$0")/.." && scripts/forge check && ./verify
