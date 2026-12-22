@@ -1,5 +1,5 @@
 <p align="center">
-  <img src=".github/assets/majesty.png" alt="majesty logo, a gold crown with a check mark cut into its band" width="128" height="128">
+  <img src=".github/assets/majesty.svg" alt="majesty logo, a gold crown with a check mark cut through it" width="128" height="128">
 </p>
 
 <h1 align="center">majesty</h1>
