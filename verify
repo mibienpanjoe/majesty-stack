@@ -1,0 +1,32 @@
+#!/usr/bin/env sh
+# The done-gate for this repository: prints failures only, one line on success.
+# Each test file runs in its own process, all at once. Every test works in its own temporary HOME.
+set -u
+cd "$(dirname "$0")"
+# Tests use a temporary HOME with no git identity. Without an email git looks the host name up in DNS on
+# every reflog write, which can take seconds per git command.
+export EMAIL="${EMAIL:-verify@example.invalid}"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+# A test that forgets its own HOME must still never write to the user's (the gate log, installed skills).
+mkdir "$tmp/home"
+export HOME="$tmp/home"
+for f in tests/test_*.py; do
+  n=$(basename "$f" .py)
+  (python3 -m unittest discover -s tests -p "$n.py" >"$tmp/$n.out" 2>&1; echo $? >"$tmp/$n.code") &
+done
+wait
+status=0
+ran=0
+for c in "$tmp"/*.code; do
+  n=$(basename "$c" .code)
+  count=$(grep -oE '^Ran [0-9]+ tests?' "$tmp/$n.out" | grep -oE '[0-9]+' || true)
+  ran=$((ran + ${count:-0}))
+  if [ "$(cat "$c")" -ne 0 ] || [ "${count:-0}" -eq 0 ]; then
+    status=1
+    echo "FAILED: $n"
+    grep -E '^(FAIL|ERROR):|^AssertionError|Error:|^FAILED' "$tmp/$n.out" | head -40
+  fi
+done
+[ "$status" -ne 0 ] && exit "$status"
+printf 'verify: ok (Ran %s tests)\n' "$ran"
