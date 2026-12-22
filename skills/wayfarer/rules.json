@@ -1,0 +1,20 @@
+{
+ "5bddb37a7984": {
+  "file": "SKILL.md",
+  "text": "Do not read the repository, specs, code, database or server logs.",
+  "level": "judgment",
+  "why": "the blind walkthrough runs in a separate fresh agent session whose prompt sets its scope"
+ },
+ "3e278bf0f645": {
+  "file": "SKILL.md",
+  "text": "Do not use `browser_evaluate`, inspect DOM internals or run console hacks.",
+  "level": "judgment",
+  "why": "keeping browser actions user-level is judged per walkthrough session"
+ },
+ "e96b66fe7022": {
+  "file": "SKILL.md",
+  "text": "Do not type internal URLs.",
+  "level": "judgment",
+  "why": "navigating only through visible controls is judged per walkthrough session"
+ }
+}

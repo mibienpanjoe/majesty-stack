@@ -1,0 +1,26 @@
+{
+ "c440ccfe3c9f": {
+  "file": "SKILL.md",
+  "text": "A 5xx or timeout means the site is unavailable — wait and retry later, do not tr",
+  "level": "judgment",
+  "why": "whether a site refused or failed needs reading its answer"
+ },
+ "d01e206dff68": {
+  "file": "SKILL.md",
+  "text": "Decide with the user if the terms are unclear; never route around a refusal.",
+  "level": "judgment",
+  "why": "unclear terms are for the user to read"
+ },
+ "8d1883a32fa8": {
+  "file": "SKILL.md",
+  "text": "Stop at the newest year minus one (or a stated cutoff) so old items don't flood ",
+  "level": "judgment",
+  "why": "the cutoff depends on the source"
+ },
+ "1ed074fcecfe": {
+  "file": "SKILL.md",
+  "text": "Mutation-check the new tests (remove the config line, the test must fail).",
+  "level": "judgment",
+  "why": "which line to remove depends on the test"
+ }
+}

@@ -1,0 +1,38 @@
+{
+ "2ab58a7dd4cc": {
+  "file": "SKILL.md",
+  "text": "The label, form, authoritative effect and receipt must agree.",
+  "level": "judgment",
+  "why": "deciding it needs the product, the user and the case in front of the agent"
+ },
+ "e170cdd70ac2": {
+  "file": "SKILL.md",
+  "text": "A stale request must not silently act on a different object or revision.",
+  "level": "judgment",
+  "why": "deciding it needs the product, the user and the case in front of the agent"
+ },
+ "3e807475d869": {
+  "file": "references/review-cases.md",
+  "text": "Do not add the example policies to an unrelated product.",
+  "level": "judgment",
+  "why": "deciding it needs the product, the user and the case in front of the agent"
+ },
+ "6298e734cd8d": {
+  "file": "references/review-cases.md",
+  "text": "Do not infer a one-submission rule from approval.",
+  "level": "judgment",
+  "why": "deciding it needs the product, the user and the case in front of the agent"
+ },
+ "83bea670404e": {
+  "file": "references/review-cases.md",
+  "text": "Do not submit another live payment as a retry test.",
+  "level": "judgment",
+  "why": "deciding it needs the product, the user and the case in front of the agent"
+ },
+ "1e9d932954fb": {
+  "file": "SKILL.md",
+  "text": "Never repeat an ambiguous live action to see what happens.",
+  "level": "judgment",
+  "why": "whether an outcome is ambiguous needs the run in front of the agent"
+ }
+}

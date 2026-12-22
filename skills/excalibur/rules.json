@@ -1,0 +1,36 @@
+{
+ "3970324dc6c7": {
+  "file": "SKILL.md",
+  "text": "Never weaken a check, skip a test, or edit `.majesty/checks.json`, `.majesty/bas",
+  "level": "nudges",
+  "by": "excalibur.tests-changed"
+ },
+ "2667040e0d24": {
+  "file": "SKILL.md",
+  "text": "`excalibur check` | Meaning | Do |  `verified` | Checks passed on these exact fi",
+  "level": "fact"
+ },
+ "74bda222e62f": {
+  "file": "SKILL.md",
+  "text": "A waiver is never a pass.",
+  "level": "blocks",
+  "by": "excalibur.unverified"
+ },
+ "fcd5e9f86cf7": {
+  "file": "SKILL.md",
+  "text": "Do not install tools or invent checks unless the user asked.",
+  "level": "judgment",
+  "why": "whether the user asked is in the conversation"
+ },
+ "7203bc78e5a8": {
+  "file": "SKILL.md",
+  "text": "A claim about behaviour the checks do not cover (a screen, a device, a live flow",
+  "level": "blocks",
+  "by": "excalibur.screen"
+ },
+ "0371a7e6e06b": {
+  "file": "SKILL.md",
+  "text": "Headless Cursor (`cursor-agent -p`) never fires its stop hook.",
+  "level": "fact"
+ }
+}

@@ -1,0 +1,7 @@
+{
+ "75f0ec774d24": {
+  "file": "SKILL.md",
+  "text": "`warden` (a pre-commit hook driven by `.majesty/never-commit`) now refuses them ",
+  "level": "fact"
+ }
+}

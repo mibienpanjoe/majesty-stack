@@ -1,0 +1,4 @@
+interface:
+  display_name: "Shapeshifter"
+  short_description: "Review controls, transitions and stale interactions"
+  default_prompt: "Use $shapeshifter to review this workflow and test whether its controls match the current actor and state."

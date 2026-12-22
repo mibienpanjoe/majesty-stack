@@ -1,0 +1,97 @@
+{
+ "46da099e300f": {
+  "file": "SKILL.md",
+  "text": "Ask first when a source was never committed or lives outside the repo.",
+  "level": "judgment",
+  "why": "where a source lives is found by asking"
+ },
+ "119c599b2bd7": {
+  "file": "SKILL.md",
+  "text": "Title` groups with `- **FR-031.** The system MUST ...` items, plus `BR-nn` and `",
+  "level": "fact"
+ },
+ "1a89d668fe10": {
+  "file": "SKILL.md",
+  "text": "An ID is defined once and never renumbered.",
+  "level": "test",
+  "by": "tests/test_scribe.py::test_duplicate_definition"
+ },
+ "e188950e38d4": {
+  "file": "references/document-guide.md",
+  "text": "Section structure.** What must be present.",
+  "level": "fact"
+ },
+ "dfbea30736b0": {
+  "file": "references/document-guide.md",
+  "text": "### Why it exists Before a single line of code is written, everyone must agree o",
+  "level": "fact"
+ },
+ "7f25537d491a": {
+  "file": "references/document-guide.md",
+  "text": "The SRS says _how precisely the system must behave_.",
+  "level": "fact"
+ },
+ "ba8a15c9d33f": {
+  "file": "references/document-guide.md",
+  "text": "Every requirement is either a MUST (the system fails if this is violated), a SHO",
+  "level": "fact"
+ },
+ "6078b2c0f579": {
+  "file": "references/document-guide.md",
+  "text": "The SRS answers \"what must happen\", not \"how it happens\".",
+  "level": "fact"
+ },
+ "56838bc2b4ac": {
+  "file": "references/document-guide.md",
+  "text": "### Why it exists The SRS says what must happen in normal operation.",
+  "level": "fact"
+ },
+ "de9e4f2587e5": {
+  "file": "references/document-guide.md",
+  "text": "The Contract says what must _always_ be true, regardless of failure modes, edge ",
+  "level": "fact"
+ },
+ "2300b8f24a45": {
+  "file": "references/document-guide.md",
+  "text": "Explicitly listing what the system must NEVER do prevents well-intentioned devel",
+  "level": "fact"
+ },
+ "623516738df2": {
+  "file": "references/document-guide.md",
+  "text": "Ask yourself. _If I handed this to an engineer three years from now who had neve",
+  "level": "fact"
+ },
+ "0ef15edf52c8": {
+  "file": "references/document-guide.md",
+  "text": "Someone must answer _who enforces each invariant?_ This document is the bridge.",
+  "level": "fact"
+ },
+ "23eae821777f": {
+  "file": "references/document-guide.md",
+  "text": "### Mindset The key rule is that **every invariant must be assigned to exactly o",
+  "level": "test",
+  "by": "tests/test_scribe.py::test_invariant_without_owner_or_enforcement"
+ },
+ "763055e398d0": {
+  "file": "references/document-guide.md",
+  "text": "Architectural style must be a named pattern (modular monolith, microservices, ev",
+  "level": "judgment",
+  "why": "the pattern and its reasons depend on the project"
+ },
+ "c53d020fd496": {
+  "file": "references/document-guide.md",
+  "text": "Component boundaries must be crisp.",
+  "level": "judgment",
+  "why": "deciding it needs the product, the user and the case in front of the agent"
+ },
+ "4c4064b0530b": {
+  "file": "references/document-guide.md",
+  "text": "The visual identity document defines a design system, meaning the palette, typog",
+  "level": "fact"
+ },
+ "6d705606bbeb": {
+  "file": "references/document-guide.md",
+  "text": "Ask yourself. _Can a frontend engineer who has never spoken to a designer implem",
+  "level": "fact"
+ }
+}

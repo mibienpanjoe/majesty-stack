@@ -1,0 +1,63 @@
+{
+ "1123f81820f5": {
+  "file": "SKILL.md",
+  "text": "A claim about behaviour the checks don't cover needs its own evidence on the rea",
+  "level": "restates",
+  "why": "excalibur's own sentence says it, and excalibur.screen enforces it for screens"
+ },
+ "5b44fc4aa993": {
+  "file": "SKILL.md",
+  "text": "The task | Quest |  Something that should work does not | `bug-fix` | New or cha",
+  "level": "fact"
+ },
+ "6b7148cd4589": {
+  "file": "SKILL.md",
+  "text": "Never append status, history or fix notes to `AGENTS.md` or `CLAUDE.md`.",
+  "level": "open",
+  "why": "forge check could refuse status or history lines in AGENTS.md and CLAUDE.md"
+ },
+ "2a5ecf0962f2": {
+  "file": "SKILL.md",
+  "text": "Open.** What the user must decide or check, or \"nothing\".",
+  "level": "fact"
+ },
+ "2da6cae8f598": {
+  "file": "quests/feature.md",
+  "text": "Never AGENTS.md or CLAUDE.md.",
+  "level": "restates",
+  "why": "the router's own rule against appending to AGENTS.md or CLAUDE.md says it"
+ },
+ "b36ddbc7495f": {
+  "file": "quests/investigation.md",
+  "text": "Do not apply it.",
+  "level": "judgment",
+  "why": "the investigation decides what to apply"
+ },
+ "bcb6832b68a5": {
+  "file": "quests/new-realm.md",
+  "text": "Never commit.** The excluded paths.",
+  "level": "fact"
+ },
+ "03e604e70aac": {
+  "file": "quests/open-pr.md",
+  "text": "Squire tries Claude, Codex and Cursor in turn and skips one whose limit is spent unt",
+  "level": "fact"
+ },
+ "cc3edd54b7e6": {
+  "file": "quests/open-pr.md",
+  "text": "A pattern over open text never settles, so take the fact where it is known.",
+  "level": "judgment",
+  "why": "whether an input is open text depends on what the product receives, which no check can read off the code"
+ },
+ "161fcd972eaa": {
+  "file": "quests/open-pr.md",
+  "text": "Never merge unless the user says so.",
+  "level": "judgment",
+  "why": "the user's standing rules decide when a merge is asked for"
+ },
+ "6f6d6c723051": {
+  "file": "quests/refactor.md",
+  "text": "Use for a change to structure that must not change behaviour.",
+  "level": "fact"
+ }
+}

@@ -1,0 +1,4 @@
+interface:
+  display_name: "Pilgrimage"
+  short_description: "Validate the path from intent to a useful result"
+  default_prompt: "Use $pilgrimage to define and check this product journey against its intended user outcome."

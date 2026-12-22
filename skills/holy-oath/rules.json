@@ -1,0 +1,14 @@
+{
+ "13e39b14e3fe": {
+  "file": "SKILL.md",
+  "text": "Never claim verified / fixed / looks good / works unless you list what you check",
+  "level": "blocks",
+  "by": "excalibur.unverified"
+ },
+ "46a4671e6a3d": {
+  "file": "SKILL.md",
+  "text": "When a change alters behaviour across a dataset — ranking, matching, extraction,",
+  "level": "judgment",
+  "why": "which changes move many results depends on the project, and the check that asked for it never blocked anything in the six weeks it existed"
+ }
+}

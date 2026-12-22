@@ -1,0 +1,20 @@
+{
+ "1f608c5ca5e2": {
+  "file": "SKILL.md",
+  "text": "Borrow patterns, never logos, art or text.",
+  "level": "judgment",
+  "why": "deciding it needs the product, the user and the case in front of the agent"
+ },
+ "864985cb4934": {
+  "file": "SKILL.md",
+  "text": "Spend boldness in one place, end with one action, and skip testimonials and logo",
+  "level": "judgment",
+  "why": "deciding it needs the product, the user and the case in front of the agent"
+ },
+ "86ea7bf84570": {
+  "file": "references/native.md",
+  "text": "Use the roles (`primary`, `surfaceContainer`, `onSurfaceVariant`), never raw hex",
+  "level": "open",
+  "why": "a lint could find a raw hex colour in screen code"
+ }
+}

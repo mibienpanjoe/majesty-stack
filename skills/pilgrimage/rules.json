@@ -1,0 +1,8 @@
+{
+ "be78d54d4683": {
+  "file": "SKILL.md",
+  "text": "Fewer setup steps never mean weaker ownership or permission checks.",
+  "level": "judgment",
+  "why": "what counts as weaker depends on the product's own guarantees"
+ }
+}

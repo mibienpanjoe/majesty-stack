@@ -1,0 +1,37 @@
+{
+ "0ac5e308cc01": {
+  "file": "assets/header-patterns.md",
+  "text": "Remove optional elements when assets or destinations do not exist.",
+  "level": "judgment",
+  "why": "deciding it needs the product, the user and the case in front of the agent"
+ },
+ "2e8ff1ddd367": {
+  "file": "assets/header-patterns.md",
+  "text": "Do not center the full document.",
+  "level": "judgment",
+  "why": "deciding it needs the product, the user and the case in front of the agent"
+ },
+ "a4df325d5b25": {
+  "file": "references/anomaly-patterns.md",
+  "text": "Do not attribute all defaults to Anomaly.",
+  "level": "judgment",
+  "why": "deciding it needs the product, the user and the case in front of the agent"
+ },
+ "8dca43452750": {
+  "file": "references/anomaly-patterns.md",
+  "text": "Codex-specific display metadata is isolated in `agents/openai.yaml`; the core in",
+  "level": "fact"
+ },
+ "0ab1324080a3": {
+  "file": "SKILL.md",
+  "text": "Every claim and command comes from the repository (manifests, releases, scripts, license file), never from what such a project usually has.",
+  "level": "judgment",
+  "why": "whether a claim holds needs reading the repository it is about"
+ },
+ "9141d465c09a": {
+  "file": "SKILL.md",
+  "text": "Do not invent a logo.",
+  "level": "judgment",
+  "why": "whether a mark was invented or supplied needs the project's assets"
+ }
+}

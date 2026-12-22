@@ -1,0 +1,7 @@
+interface:
+  display_name: "Round Table"
+  short_description: "Majesty's entry point for rigorous work"
+  default_prompt: "Use $round-table for this task."
+
+policy:
+  allow_implicit_invocation: false

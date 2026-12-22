@@ -1,0 +1,14 @@
+{
+ "e7f64fa131f2": {
+  "file": "SKILL.md",
+  "text": "Never rewrite the user's roadmap to make it parse.",
+  "level": "judgment",
+  "why": "telling a needed fix from a reshape of the user's roadmap needs reading it"
+ },
+ "dcdab6a9e22f": {
+  "file": "SKILL.md",
+  "text": "Do not paste the graph as text into the chat.",
+  "level": "open",
+  "why": "a stop hook could find a drawn graph in the final message"
+ }
+}

@@ -1,0 +1,7 @@
+interface:
+  display_name: "Illuminator"
+  short_description: "README structure and branding inspired by Anomaly"
+  default_prompt: "Utilise $illuminator pour structurer et presenter le README de ce projet avec son identite visuelle."
+
+policy:
+  allow_implicit_invocation: true

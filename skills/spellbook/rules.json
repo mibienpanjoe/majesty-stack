@@ -1,0 +1,19 @@
+{
+ "591a6e8f7e8f": {
+  "file": "SKILL.md",
+  "text": "The change you made looks like it broke things it never touched, and every downs",
+  "level": "fact"
+ },
+ "8025a8c4fc0c": {
+  "file": "SKILL.md",
+  "text": "Delete or invalidate only the cache entries you mean to replace; never wipe the ",
+  "level": "judgment",
+  "why": "which entries a change replaces depends on the change"
+ },
+ "a510fa6f44cc": {
+  "file": "SKILL.md",
+  "text": "derive facts from other facts (a named weekday plus a date fixes the year; a rel",
+  "level": "judgment",
+  "why": "deciding it needs the product, the user and the case in front of the agent"
+ }
+}

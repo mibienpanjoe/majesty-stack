@@ -1,0 +1,9 @@
+{
+ "open": 4,
+ "agents": {
+  "antigravity": 0.69,
+  "claude": 0.69,
+  "codex": 0.69,
+  "cursor": 0.69
+ }
+}
