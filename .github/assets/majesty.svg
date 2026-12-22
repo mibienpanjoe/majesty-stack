@@ -1,7 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="majesty">
-  <mask id="check" maskUnits="userSpaceOnUse" x="0" y="0" width="256" height="256">
-    <path fill="#fff" d="M0 0h256v256H0z"/>
-    <path fill="none" stroke="#000" stroke-width="22" stroke-linecap="round" stroke-linejoin="round" d="M88 162 116 190 170 136"/>
-  </mask>
-  <path mask="url(#check)" fill="#E0A21B" stroke="#E0A21B" stroke-width="16" stroke-linejoin="round" d="M28 76 78 116 128 40 178 116 228 76 208 214H48Z"/>
-</svg>

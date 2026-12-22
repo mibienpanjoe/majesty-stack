@@ -1,6 +1,6 @@
 # Principles
 
-majesty exists so that a person can hand work to a coding agent and trust the report that comes back. Every tool and skill in it follows the ten principles below. When two of them conflict, the earlier one wins.
+majesty exists so that a person can hand work to a coding agent without repeating the rules, chasing the last step or checking every claim. Every tool and skill in it follows the ten principles below. When two of them conflict, the earlier one wins.
 
 ## 1. Checks over prose
 

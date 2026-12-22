@@ -46,6 +46,7 @@ def prose_lines(text: str):
             continue
         line = re.sub(r"`[^`]*`", "", line)
         line = re.sub(r"\]\([^)]*\)", "]", line)       # markdown link targets
+        line = re.sub(r'\b(media|src|srcset|href)="[^"]*"', "", line)  # attributes nobody reads, unlike alt
         line = re.sub(r"https?://\S+", "", line)
         line = re.sub(r"\b\d{1,2}:\d{2}\b", "", line)   # times
         yield n, line
@@ -67,8 +68,8 @@ class ProseTest(unittest.TestCase):
         self.assertEqual(found, [], "\n" + "\n".join(found))
 
     def test_detector_catches_and_allows_the_right_things(self):
-        bad = ["Done — mostly.", "Goal: one sentence.", "**Why:** because."]
-        good = ["Steps:", "**Then:**", "Run `a: b` now.", "At 20:04 it passed.", "See [x](http://a.b/c:d).",
+        bad = ["Done — mostly.", "Goal: one sentence.", "**Why:** because.", '<img src="a.png" alt="Goal: one">']
+        good = ["Steps:", "**Then:**", "Run `a: b` now.", "At 20:04 it passed.", "See [x](http://a.b/c:d).", '<source media="(prefers-color-scheme: dark)">',
                 "```\nkey: value\n```", "````md\n```json\n{\"a\": 1}\n```\nx: y\n````"]
         for t in bad:
             self.assertTrue(any(True for n, l in prose_lines(t)

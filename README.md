@@ -1,40 +1,53 @@
 <p align="center">
-  <img src=".github/assets/majesty.svg" alt="majesty logo, a gold crown with a check mark cut through it" width="128" height="128">
+  <img src=".github/assets/majesty.png" alt="majesty logo, a gold crown with a check mark cut into its band" width="128" height="128">
 </p>
 
 <h1 align="center">majesty</h1>
 
-<p align="center"><strong>An agent says "done". majesty makes it prove it.</strong></p>
+<p align="center"><strong>Coding agents that remember your rules, finish what you asked and prove it works.</strong></p>
 
-majesty is a set of skills, hooks and small command line tools for coding agents. It works with Claude Code, Codex, Cursor, OpenCode and Gemini CLI, on your machine, with Python 3.10 and git.
+majesty is a set of skills, hooks and small command line tools that you add to the coding agents you already use. It runs on your machine, with Python 3.10 and git.
 
-| Agent | Skills and git hooks | Session brief and done-gate enforced by hooks |
-|---|---|---|
-| Claude Code, Codex, Cursor, Antigravity | Yes | Yes |
-| OpenCode, Gemini CLI | Yes | No. The agent can still run the commands |
+| When | What majesty does |
+|---|---|
+| A session starts | Gives the agent a short brief on the state of the work, with as many of your saved rules as fit |
+| During the work | Refuses commits and pull requests that break the project's format, carry unwanted files or skip the review. With `/round-table`, the agent also follows a short playbook for the task |
+| The agent says it is done | Runs the project's checks on the exact files, and sends the agent back when they fail |
+| Before a pull request | Has a second agent, which never saw the work, compare it with what you asked |
+| Over time | Finds the corrections you keep repeating, so they can become checks, and measures what the skills and the checks cost |
+
+It works with these agents.
+
+| Agent | Skills, commands and git hooks | Refused commands and done-gate | Automatic session brief |
+|---|---|---|---|
+| Claude Code, Codex, Antigravity | Yes | Yes | Yes |
+| Cursor | Yes | Yes | No, the agent runs `regent brief` |
+| OpenCode, Gemini CLI | Yes | No, the agent runs `excalibur run` when asked | No, the agent runs `regent brief` |
 
 [Quick start](#quick-start) · [Principles](PRINCIPLES.md) · [How it is built](docs/architecture.md) · [Contributing](CONTRIBUTING.md)
 
 ## The problem
 
-Coding agents fail in a few ways that come back in every project.
+Coding agents write good code. The work around the code still falls on you.
 
-- They say "done" when nothing changed for the person who asked.
-- They stop before the last step, often the review.
-- They do things nobody asked for.
-- They learn a rule in one session and forget it in the next, or in another tool.
+- You explain the project and your rules again in each session, and again in each tool.
+- You check by hand whether "done" is true.
+- You ask for the last steps, such as the tests, the review or the pull request.
+- You find changes nobody asked for.
+- You correct a mistake, and next week you correct it again.
 
-The usual answer is more instructions. Instructions cost tokens in every session, and an agent can ignore them.
+A longer instruction file does not fix this. It costs tokens on every call, and an agent can still ignore it.
 
 ## The idea
 
 A test, a lint or a hook costs no tokens until it fails, and an agent cannot argue with it. So majesty turns each lesson into a check whenever it can, and keeps prose for what no check can decide. [PRINCIPLES.md](PRINCIPLES.md) explains the ten rules it is built on.
 
-It has three objectives.
+It has four objectives.
 
-1. **Trust.** What an agent reports as done was proved on the exact files it leaves behind.
-2. **Known cost.** Each part is kept as small as it can be, and what it costs in tokens is measured.
-3. **One stack.** The same skills and commands work in every agent you use, and the same hooks in those that support them.
+1. **Less to repeat.** A new session starts from a short brief on the work and your rules, instead of from nothing.
+2. **Trust.** What an agent reports as done was proved on the exact files it leaves behind.
+3. **Known cost.** Each part is kept as small as it can be, and what it costs in tokens is measured.
+4. **One stack.** The same skills and commands work in every agent you use, and the same hooks in those that support them.
 
 ## Quick start
 
