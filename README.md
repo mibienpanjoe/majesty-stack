@@ -1,8 +1,5 @@
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/majesty-dark.svg">
-    <img src=".github/assets/majesty.svg" alt="majesty logo, a letter M shaped like a crown above a gold line" width="128" height="128">
-  </picture>
+  <img src=".github/assets/majesty.png" alt="majesty logo, a gold crown with a check mark cut into its band" width="128" height="128">
 </p>
 
 <h1 align="center">majesty</h1>
