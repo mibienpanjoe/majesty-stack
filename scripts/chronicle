@@ -1,0 +1,211 @@
+#!/usr/bin/env python3
+"""chronicle: the user's rules, shared by every agent.
+
+Claude keeps what the user taught it in its own memory folder, and Codex, Cursor and Gemini never read it.
+chronicle puts those rules, and any an agent adds here, into `regent brief`, which every agent reads at the start
+of a session.
+
+  chronicle list [--json]           the rules the brief shows for this project, Claude's and chronicle's own
+  chronicle add TEXT [--project] [--id ID]
+                                    keep a rule for every project (~/.majesty/memory.jsonl), or for this one
+                                    (.majesty/state/memory.jsonl, ignored by git)
+  chronicle forget ID               remove a rule chronicle keeps. Claude's own are removed in Claude's memory
+
+Claude's rules are read where Claude keeps them (~/.claude/projects/<project>/memory/*.md, the feedback and user
+kinds), at each read, so a rule removed there is gone here too. Nothing is copied. A rule is one line, the
+description of a Claude memory or the text given to add. Rules are prose, so when one keeps coming back, turn it
+into a check (`lorekeeper mine --compare DAY` shows whether a class of correction dropped after a day).
+"""
+import argparse
+import datetime as dt
+import json
+import re
+import sys
+from pathlib import Path
+
+KINDS = ("feedback", "user")  # the Claude memory kinds that hold a rule about how to work
+BRIEF_BYTES = 520             # the most the rules take in the brief
+RULE_CHARS = 120
+
+
+def store(root, project: bool) -> Path:
+    if project:
+        d = Path(root) / ".majesty" / "state"
+        return d / "memory.jsonl"
+    return Path.home() / ".majesty" / "memory.jsonl"
+
+
+def read_store(path: Path) -> list:
+    try:
+        rows = path.read_text().splitlines()
+    except OSError:
+        return []
+    out = []
+    for row in rows:
+        try:
+            r = json.loads(row)
+        except ValueError:
+            continue
+        if isinstance(r, dict) and isinstance(r.get("text"), str) and r.get("id"):
+            out.append(r)
+    return out
+
+
+def frontmatter(text: str) -> dict:
+    """The name, description and type of a Claude memory file, read without a YAML parser."""
+    m = re.match(r"---\n(.*?)\n---", text, re.S)
+    out = {}
+    for line in (m.group(1) if m else "").splitlines():
+        k, sep, v = line.strip().partition(":")
+        if sep and k in ("name", "description", "type"):
+            v = v.strip()
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+                v = v[1:-1].replace('\\"', '"')
+            out[k] = v
+    return out
+
+
+def memory_folder(root) -> Path:
+    """Claude's memory folder for this checkout, else for the main checkout when this one is a git worktree."""
+    def at(path):
+        return Path.home() / ".claude" / "projects" / re.sub(r"[^A-Za-z0-9]", "-", str(path)) / "memory"
+    folder = at(Path(root))
+    if folder.is_dir():
+        return folder
+    import subprocess
+    p = subprocess.run(["git", "-C", str(root), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                       capture_output=True, text=True)
+    common = Path(p.stdout.strip()) if p.returncode == 0 and p.stdout.strip() else None
+    return at(common.parent) if common and common.name == ".git" else folder
+
+
+def claude_rules(root) -> list:
+    folder = memory_folder(root)
+    out = []
+    for f in sorted(folder.glob("*.md")) if folder.is_dir() else []:
+        if f.name == "MEMORY.md":
+            continue
+        try:
+            meta = frontmatter(f.read_text())
+        except (OSError, UnicodeDecodeError):
+            continue
+        if meta.get("type") in KINDS and meta.get("description"):
+            out.append({"id": meta.get("name") or f.stem, "text": meta["description"], "src": "claude",
+                        "at": dt.datetime.fromtimestamp(f.stat().st_mtime).strftime("%Y-%m-%d")})
+    return out
+
+
+def rules(root) -> list:
+    """Every rule for this project, chronicle's own first (this project's, then the user's), newest first in each."""
+    own = []
+    for project in (True, False):
+        found = read_store(store(root, project))
+        own += [dict(r, src="project" if project else "user") for r in reversed(found)]
+    seen, out = set(), []
+    for r in own + claude_rules(root):
+        if r["id"] not in seen:
+            seen.add(r["id"])
+            out.append(r)
+    return out
+
+
+def short(text: str, n: int) -> str:
+    text = re.sub(r"\s+", " ", text).strip().rstrip(".")
+    return text if len(text) <= n else text[: n - 3] + "..."
+
+
+def brief_line(root, agent=None) -> str:
+    """One line of rules for regent brief, or "". Read-only. Claude's own rules are left out for Claude, which
+    already loads them."""
+    found = [r for r in rules(root) if not (agent == "claude" and r["src"] == "claude")]
+    if not found:
+        return ""
+    head, shown = "**Your rules.** ", []
+    for r in found:
+        line = head + " ".join(f"({i + 1}) {t}." for i, t in enumerate(shown + [short(r["text"], RULE_CHARS)]))
+        if len(line.encode()) > BRIEF_BYTES:
+            break
+        shown.append(short(r["text"], RULE_CHARS))
+    rest = len(found) - len(shown)
+    return head + " ".join(f"({i + 1}) {t}." for i, t in enumerate(shown)) + \
+        (f" {rest} more in `chronicle list`." if rest else "")
+
+
+def slug(text: str) -> str:
+    return "-".join(re.findall(r"[a-z0-9]+", text.lower())[:6]) or "rule"
+
+
+def git_root() -> Path:
+    import subprocess
+    p = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    return Path(p.stdout.strip()) if p.returncode == 0 and p.stdout.strip() else Path.cwd()
+
+
+def cmd_list(args) -> int:
+    found = rules(git_root())
+    if args.json:
+        print(json.dumps(found, indent=1))
+    elif not found:
+        print("chronicle: no rule kept for this project")
+    else:
+        print("\n".join(f"{r['id']} [{r['src']}] {r['text']}" for r in found))
+    return 0
+
+
+def cmd_add(args) -> int:
+    text = re.sub(r"\s+", " ", args.text).strip()
+    if not text:
+        print("chronicle: give the rule as text")
+        return 2
+    root = git_root()
+    path = store(root, args.project)
+    rid = args.id or slug(text)
+    if any(r["id"] == rid for r in rules(root)):
+        print(f"chronicle: {rid} is already kept. `chronicle forget {rid}` first, or pass another --id")
+        return 1
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if args.project and not (path.parent / ".gitignore").exists():
+        (path.parent / ".gitignore").write_text("*\n")
+    with path.open("a") as f:
+        f.write(json.dumps({"id": rid, "text": text, "at": dt.date.today().isoformat()}) + "\n")
+    print(f"chronicle: kept {rid} for {'this project' if args.project else 'every project'}")
+    return 0
+
+
+def cmd_forget(args) -> int:
+    root = git_root()
+    for project in (True, False):
+        path = store(root, project)
+        found = read_store(path)
+        kept = [r for r in found if r["id"] != args.id]
+        if len(kept) != len(found):
+            path.write_text("".join(json.dumps(r) + "\n" for r in kept))
+            print(f"chronicle: forgot {args.id}")
+            return 0
+    if any(r["id"] == args.id for r in claude_rules(root)):
+        print(f"chronicle: {args.id} is in Claude's memory. Remove it there, and it is gone here too.")
+        return 1
+    print(f"chronicle: no rule {args.id}")
+    return 1
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="chronicle", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("list")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_list)
+    p = sub.add_parser("add")
+    p.add_argument("text")
+    p.add_argument("--project", action="store_true")
+    p.add_argument("--id")
+    p.set_defaults(fn=cmd_add)
+    p = sub.add_parser("forget")
+    p.add_argument("id")
+    p.set_defaults(fn=cmd_forget)
+    args = ap.parse_args(argv)
+    return args.fn(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

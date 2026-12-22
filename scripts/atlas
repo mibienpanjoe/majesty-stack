@@ -1,0 +1,900 @@
+#!/usr/bin/env python3
+"""atlas: draws a roadmap or a map of the code as a graph you open in a browser.
+
+A roadmap written as a table or a task list is hard to follow. atlas reads it
+and draws who does what, what waits on what and what can start now. For code,
+the agent writes a small graph of what it read, and atlas draws that.
+
+  atlas roadmap [FILE] [--name N] [--all]
+                          a roadmap from FILE, or from tasks/todo.md, or from the first
+                          *roadmap*.md with a dependency table. FILE is a markdown file with
+                          a table (an ID column and a "Starts after" or "Depends on" column,
+                          and optionally Owner and Status), or a checklist in the ledger's format
+  atlas draw SPEC [--name N]
+                          a map from a JSON graph (SPEC is a file, or - for stdin)
+  atlas list              the maps of this project, and which ones are out of date
+  atlas open [NAME]       open a map in the browser (the index when no name is given)
+  atlas refresh [NAME..]  draw the maps again from their sources
+  atlas mermaid NAME      print a map as Mermaid text, to paste in a chat or an issue
+
+Maps are written to .majesty/atlas/NAME.html, one self-contained file each, with
+index.html listing them. The folder ignores itself in git, so a map is never
+committed. --out DIR writes somewhere else, and --open opens the result.
+
+The graph for `atlas draw`:
+
+  {"title": "How a request is served",
+   "nodes": [{"id": "api", "label": "HTTP API", "group": "Backend",
+              "note": "Validates the request and calls the service", "source": "api/main.py"}],
+   "edges": [{"from": "web", "to": "api", "label": "calls"}]}
+
+`id` and `label` are required. `group` puts nodes in one band, and `source` is the
+file or folder the node stands for. atlas refuses a map with an edge to a node that
+does not exist, a source that does not exist, more than 40 nodes (draw two maps), or
+several nodes and no edge. So a map only shows what was read.
+"""
+import argparse
+import datetime as dt
+import hashlib
+import html
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ledger as L  # noqa: E402
+
+MAX_NODES = 40
+MAX_LABEL = 90
+W, H, GAP_X, GAP_Y, PAD, HEAD = 216, 80, 56, 16, 24, 32
+STATUS_TEXT = {"done": "done", "doing": "in progress", "ready": "can start", "waiting": "waits"}
+
+ID_WORDS = ("slice", "id", "lot", "task", "tranche", "#", "item", "milestone", "phase", "step", "ticket", "issue", "key", "tâche")
+TITLE_WORDS = ("content", "title", "description", "what", "name", "contenu", "titre", "summary", "scope", "task",
+               "feature", "deliverable", "livrable", "objet")
+OWNER_WORDS = ("owner", "assignee", "assigned", "who", "responsable", "propriétaire", "lead", "porteur")
+DEP_WORDS = ("starts after", "start after", "depends", "dependenc", "blocked by", "requires", "prerequisite", "needs",
+             "dépend", "après", "after", "prérequis")
+STATUS_WORDS = ("status", "state", "statut", "état", "etat", "progress", "avancement")
+DONE = re.compile(r"\b(done|merged|shipped|complete[d]?|closed|termin[ée]e?s?|fait|livr[ée]e?|fini)\b|✅|☑|^\s*x\s*$", re.I)
+DOING = re.compile(r"\b(in progress|doing|wip|started|ongoing|en cours|in review|active)\b|🚧|🔄", re.I)
+NOT = r"(?:not|non|pas|never|jamais)\s+(?:yet\s+|encore\s+)?"  # a negation counts only right before the status word
+OPEN = re.compile(r"\bun(started|finished|done)\b|\bto ?do\b|à faire", re.I)
+NOTHING = re.compile(r"^(none|nothing|n/?a|aucune?|rien|no|non|tbd|start|now)?$", re.I)
+
+
+class Refused(Exception):
+    pass
+
+
+# ---- where things are ----
+
+def project_root(cwd=".") -> Path:
+    try:
+        p = subprocess.run(["git", "-C", str(cwd), "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    except OSError:
+        p = None
+    return Path(p.stdout.strip()) if p and p.returncode == 0 and p.stdout.strip() else Path(cwd).resolve()
+
+
+def atlas_dir(root: Path) -> Path:
+    return root / ".majesty" / "atlas"
+
+
+def slug(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-") or "map"
+
+
+def sha(path: Path) -> str:
+    return hashlib.sha1(path.read_bytes()).hexdigest() if path.is_file() else ""
+
+
+def rel(path: Path, root: Path) -> str:
+    try:
+        return str(path.resolve().relative_to(root.resolve()))
+    except ValueError:
+        return str(path)
+
+
+# ---- reading a roadmap ----
+
+def plain(cell: str) -> str:
+    """A table cell as text: no emphasis, code marks, links or line breaks."""
+    cell = re.sub(r"<br\s*/?>", " ", cell)
+    cell = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", cell)
+    cell = re.sub(r"`([^`]*)`", r"\1", cell)
+    cell = re.sub(r"\*{1,3}([^*]+)\*{1,3}", r"\1", cell)
+    cell = re.sub(r"(?<![\w])_{1,3}([^_]+)_{1,3}(?![\w])", r"\1", cell)  # user_id keeps its underscore
+    return re.sub(r"\s+", " ", cell.replace("\\|", "|")).strip()
+
+
+def cells(line: str) -> list:
+    line = line.strip()
+    line = line[1:] if line.startswith("|") else line
+    line = line[:-1] if line.endswith("|") and not line.endswith("\\|") else line
+    return [plain(c) for c in re.split(r"(?<!\\)\|", line)]
+
+
+RULE = re.compile(r"^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$")
+
+
+def tables(text: str) -> list:
+    """(header cells, rows) for every markdown table outside code blocks."""
+    lines, keep, fence = text.splitlines(), [], False
+    for line in lines:
+        if re.match(r"\s*(```|~~~)", line):
+            fence = not fence
+            keep.append("")
+        else:
+            keep.append("" if fence else line)
+    out, i = [], 0
+    while i < len(keep) - 1:
+        if "|" in keep[i] and RULE.match(keep[i + 1]) and "|" in keep[i + 1]:
+            head, rows, j = cells(keep[i]), [], i + 2
+            while j < len(keep) and "|" in keep[j]:
+                rows.append(cells(keep[j]))
+                j += 1
+            out.append((head, rows))
+            i = j
+        else:
+            i += 1
+    return out
+
+
+def roles(head: list) -> dict:
+    """Which column is the id, the title, the owner, the dependencies and the status."""
+    low = [h.lower().strip() for h in head]
+    out, used = {}, set()
+
+    def take(role, words, exact=False):
+        for n, h in enumerate(low):
+            if n in used or not h:
+                continue
+            if (h in words) if exact else any(w in h for w in words):
+                out[role] = n
+                used.add(n)
+                return
+    take("deps", DEP_WORDS)
+    take("status", STATUS_WORDS)
+    take("owner", OWNER_WORDS)
+    take("id", ID_WORDS, exact=True)
+    take("id", ID_WORDS) if "id" not in out else None
+    take("title", TITLE_WORDS)
+    rest = [n for n in range(len(head)) if n not in used]
+    if "id" not in out and rest:
+        out["id"] = rest.pop(0)
+        used.add(out["id"])
+    if "title" not in out and rest:
+        out["title"] = rest[0]
+    return out
+
+
+def split_refs(cell: str, ids: list, titles: dict) -> tuple:
+    """(ids named in a dependency cell, the text left over that names something else)."""
+    found, rest = [], cell
+    for i in sorted(ids, key=len, reverse=True):
+        pat = re.compile(r"(?<![\w-])" + re.escape(i) + r"(?![\w-])", re.I)
+        if pat.search(rest):
+            found.append(i)
+            rest = pat.sub(" ", rest)
+    left = []
+    for part in re.split(r"[,;+&]|\band\b|\bet\b", rest):
+        part = part.strip(" .:-–—()")
+        if NOTHING.match(part):
+            continue
+        if part.lower() in titles:
+            found.append(titles[part.lower()])
+        else:
+            left.append(part)
+    return [i for i in ids if i in found], ", ".join(left)
+
+
+def status_of(cell: str) -> str:
+    """done, doing, or nothing when the cell does not say (or says it has not begun)."""
+    if OPEN.search(cell):
+        return ""
+    for state, pat in (("done", DONE), ("doing", DOING)):
+        for m in pat.finditer(cell):
+            if not re.search(NOT + r"$", cell[:m.start()], re.I):
+                return state
+    return ""
+
+
+def roadmap_from_tables(text: str) -> list:
+    """Nodes from every table that has a dependency column. Each node keeps its other columns as fields."""
+    rows = []
+    for head, body in tables(text):
+        r = roles(head)
+        if "deps" not in r or "id" not in r:
+            continue
+        for row in body:
+            row = row + [""] * (len(head) - len(row))
+            m = re.match(r"^(\S+)\s*\((.+)\)$", row[r["id"]])  # "T01 (resolved)" is the id T01 with a remark
+            if m:
+                row[r["id"]] = m.group(1)
+                row.append(m.group(2))
+            if row[r["id"]]:
+                rows.append((head, r, row))
+    ids = []
+    for _, r, row in rows:
+        if row[r["id"]] not in ids:
+            ids.append(row[r["id"]])
+    titles = {row[r["title"]].lower(): row[r["id"]] for _, r, row in rows if "title" in r and row[r["title"]]}
+    nodes, seen = [], set()
+    for head, r, row in rows:
+        nid = row[r["id"]]
+        if nid in seen:
+            continue
+        seen.add(nid)
+        deps, other = split_refs(row[r["deps"]], ids, titles)
+        remark = row[len(head)] if len(row) > len(head) else ""
+        status = row[r["status"]] if "status" in r else remark
+        title = row[r["title"]] if "title" in r else ""
+        fields = {head[n]: row[n] for n in range(len(head)) if n not in r.values() and head[n] and row[n]}
+        if remark:
+            fields["Remark"] = remark
+        nodes.append({"id": nid, "tag": nid if title else "", "label": title or nid,
+                      "group": row[r["owner"]] if "owner" in r else "", "deps": [d for d in deps if d != nid],
+                      "also": other, "state": status_of(status),
+                      "fields": fields})
+    return nodes
+
+
+def roadmap_from_ledger(tasks: dict, show_all: bool) -> list:
+    """Nodes from ledger tasks. Without --all, a finished task shows only when an open one waits on it."""
+    order = sorted(tasks.values(), key=lambda t: t.todo_line)
+    needed = {d for t in order if not t.done for d in t.deps}
+    nodes = []
+    for t in order:
+        if t.done and not show_all and t.id not in needed:
+            continue
+        nodes.append({"id": t.id, "tag": t.id, "label": t.title or t.id, "group": t.phase if t.phase != t.title else "",
+                      "deps": [d for d in t.deps if d in tasks], "also": "", "state": "done" if t.done else "",
+                      "fields": {"Files": ", ".join(t.files)} if t.files else {}})
+    kept = {n["id"] for n in nodes}
+    for n in nodes:
+        n["deps"] = [d for d in n["deps"] if d in kept]
+    groups = {n["group"] for n in nodes}
+    if len(groups) > 8 or len(groups) * 2 > len(nodes):  # headings that are tasks, not phases
+        for n in nodes:
+            n["group"] = ""
+    return nodes
+
+
+def find_roadmap(root: Path):
+    todo = root / "tasks" / "todo.md"
+    if todo.is_file() and (L.load(root) or roadmap_from_tables(todo.read_text(errors="replace"))):
+        return todo
+    skip = {".git", "node_modules", ".majesty", "vendor", "dist", "build", ".venv", "venv"}
+    found = []
+    for depth in ("*", "*/*", "*/*/*"):
+        for f in sorted(root.glob(depth)):
+            if f.is_file() and f.suffix.lower() == ".md" and "roadmap" in f.name.lower() \
+                    and not skip & set(f.relative_to(root).parts):
+                found.append(f)
+    for f in found:
+        if roadmap_from_tables(f.read_text(errors="replace")):
+            return f
+    return None
+
+
+def build_roadmap(root: Path, file, show_all=False) -> tuple:
+    """(spec, sources) for a roadmap. file is a path relative to the project, or None to find one."""
+    src = (root / file) if file else find_roadmap(root)
+    if not src or not src.is_file():
+        raise Refused(f"{file} does not exist" if file else
+                      "no roadmap found. Give a markdown file with a table that has an ID column and a "
+                      "\"Starts after\" or \"Depends on\" column, or write tasks/todo.md")
+    text = src.read_text(errors="replace")
+    sources = [src]
+    nodes = roadmap_from_tables(text)
+    listed = L.load(root, todo_f=src)
+    if listed and (src == root / "tasks" / "todo.md" or not any(n["deps"] for n in nodes)):
+        nodes = []  # a task list, whose tables are notes and not the roadmap
+    if nodes:
+        if not any(n["state"] for n in nodes):  # no status column: take what is checked in the task list
+            for todo in (root / "tasks" / "todo.md", src.parent / "TODO.md", root / "TODO.md"):
+                done = {t.id for t in L.load(root, todo_f=todo).values() if t.done} if todo.is_file() else set()
+                if done & {n["id"] for n in nodes}:
+                    sources.append(todo)
+                    for n in nodes:
+                        n["state"] = "done" if n["id"] in done else ""
+                    break
+    else:
+        tasks = listed
+        nodes = roadmap_from_ledger(tasks, show_all)
+        plan = src.parent / "plan.md"
+        sources += [plan] if plan.is_file() else []
+        if not tasks:
+            raise Refused(f"{rel(src, root)} has no table with a dependency column and no task checklist")
+        if not nodes:
+            raise Refused(f"every task in {rel(src, root)} is done. Use --all to draw them anyway")
+    by = {n["id"]: n for n in nodes}
+    for n in nodes:
+        if not n["state"]:
+            # a reference atlas cannot resolve is not known to be done, so the item waits
+            n["state"] = "ready" if all(by[d]["state"] == "done" for d in n["deps"]) and not n["also"] else "waiting"
+    m = re.search(r"^#\s+(.+)$", text, re.M)
+    title = plain(m.group(1)) if m else "Roadmap"
+    spec = {"title": title if "roadmap" in title.lower() else f"Roadmap. {title}", "kind": "roadmap",
+            "nodes": [{k: v for k, v in n.items() if k != "deps"} for n in nodes],
+            "edges": [{"from": d, "to": n["id"]} for n in nodes for d in n["deps"]]}
+    return spec, sources
+
+
+# ---- checking a drawn map ----
+
+def check_spec(spec, root: Path) -> list:
+    if not isinstance(spec, dict) or not isinstance(spec.get("nodes"), list) or not spec["nodes"]:
+        return ["the graph needs a \"nodes\" list (see atlas --help)"]
+    problems, ids = [], []
+    for n in spec["nodes"]:
+        if not isinstance(n, dict) or not str(n.get("id", "")).strip() or not str(n.get("label", "")).strip():
+            problems.append(f"a node has no id or no label ({json.dumps(n)[:80]})")
+            continue
+        if n["id"] in ids:
+            problems.append(f"two nodes have the id {n['id']}")
+        ids.append(n["id"])
+        if len(str(n["label"])) > MAX_LABEL:
+            problems.append(f"the label of {n['id']} is over {MAX_LABEL} characters. Put the detail in \"note\"")
+        if n.get("source") and not (root / str(n["source"])).exists():
+            problems.append(f"{n['id']} cites {n['source']}, which does not exist")
+    edges = spec.get("edges") or []
+    for e in edges:
+        for end in ("from", "to"):
+            if not isinstance(e, dict) or e.get(end) not in ids:
+                problems.append(f"an edge goes {end} {e.get(end) if isinstance(e, dict) else e}, which is not a node")
+    if len(ids) > MAX_NODES:
+        problems.append(f"{len(ids)} nodes is more than a reader can follow (limit {MAX_NODES}). "
+                        "Draw one overview and one map per part")
+    if len(ids) > 1 and not edges:
+        problems.append("no edge. Boxes with nothing between them are a list, so write a list")
+    return problems
+
+
+def clean_spec(spec: dict) -> dict:
+    nodes = [{"id": str(n["id"]), "tag": str(n.get("source") or ""), "label": str(n["label"]),
+              "group": str(n.get("group") or ""), "note": str(n.get("note") or ""),
+              "source": str(n.get("source") or ""), "state": "", "fields": {}} for n in spec["nodes"]]
+    edges = [{"from": str(e["from"]), "to": str(e["to"]), "label": str(e.get("label") or "")} for e in spec.get("edges") or []]
+    return {"title": str(spec.get("title") or "Map"), "kind": "map", "nodes": nodes, "edges": edges}
+
+
+# ---- layout ----
+
+def layout(spec: dict) -> dict:
+    """Column = how many steps a node is from a start, band = its group. Edges that close a loop are marked back."""
+    nodes, edges = spec["nodes"], [e for e in spec["edges"] if e["from"] != e["to"]]
+    ids = [n["id"] for n in nodes]
+    out = {i: [] for i in ids}
+    for e in edges:
+        e["back"] = False
+        out[e["from"]].append(e)
+    state = {}
+    for start in ids:  # depth-first, without recursion: a long chain must not hit the recursion limit
+        if start in state:
+            continue
+        state[start] = 1
+        stack = [(start, iter(out[start]))]
+        while stack:
+            v, it = stack[-1]
+            for e in it:
+                if state.get(e["to"]) == 1:
+                    e["back"] = True
+                elif e["to"] not in state:
+                    state[e["to"]] = 1
+                    stack.append((e["to"], iter(out[e["to"]])))
+                    break
+            else:
+                state[v] = 2
+                stack.pop()
+    fwd = [e for e in edges if not e["back"]]
+    preds = {i: [e["from"] for e in fwd if e["to"] == i] for i in ids}
+    waiting = {i: len(preds[i]) for i in ids}
+    depth = {i: 0 for i in ids}
+    queue = [i for i in ids if not waiting[i]]
+    while queue:
+        v = queue.pop(0)
+        for e in out[v]:
+            if not e["back"]:
+                depth[e["to"]] = max(depth[e["to"]], depth[v] + 1)
+                waiting[e["to"]] -= 1
+                if not waiting[e["to"]]:
+                    queue.append(e["to"])
+    groups = []
+    for n in nodes:
+        if n["group"] not in groups:
+            groups.append(n["group"])
+    banded = len(groups) > 1
+    label_w = 152 if banded else 0
+    cols = max(depth.values()) + 1
+    cell = {}
+    for n in nodes:
+        cell.setdefault((n["group"] if banded else "", depth[n["id"]]), []).append(n["id"])
+    bands, y = [], HEAD if spec["kind"] == "roadmap" else 0
+    for g in (groups if banded else [""]):
+        rows = max(len(v) for (gg, _), v in cell.items() if gg == g)
+        height = PAD * 2 + rows * H + (rows - 1) * GAP_Y
+        bands.append({"name": g, "top": y, "height": height})
+        y += height
+    pos, order = {}, {i: n for n, i in enumerate(ids)}
+    for d in range(cols):
+        for b in bands:
+            here = cell.get((b["name"], d), [])
+            def pull(i):  # sit near what it depends on, so arrows cross less
+                ys = [pos[p][1] for p in preds[i] if p in pos]
+                return (sum(ys) / len(ys) if ys else 1e9, order[i])
+            for k, i in enumerate(sorted(here, key=pull)):
+                pos[i] = (label_w + PAD + d * (W + GAP_X), b["top"] + PAD + k * (H + GAP_Y))
+    # An arrow that jumps a column would run behind the boxes there. It takes the free strip at a band's edge instead.
+    strips = [b["top"] + 10 for b in bands] + [y - 10]
+    used = {}
+    for x in edges:
+        a, b = pos[x["from"]], pos[x["to"]]
+        lo, hi = sorted((a[1], b[1]))
+        between = [q for i, q in pos.items() if a[0] < q[0] < b[0] and q[1] + H > lo and q[1] < hi + H]
+        x["via"] = None
+        if not x["back"] and between:
+            mid = (a[1] + b[1]) / 2 + H / 2
+            strip = min(strips, key=lambda c: (abs(a[1] + H / 2 - c) + abs(c - b[1] - H / 2), abs(c - mid)))
+            used[strip] = used.get(strip, 0) + 1
+            x["via"] = strip + (used[strip] - 1) % 3 * 5 * (-1 if strip == strips[-1] else 1) - 5
+    return {"pos": pos, "bands": bands, "banded": banded, "label_w": label_w, "cols": cols, "depth": depth,
+            "width": label_w + PAD * 2 + cols * W + (cols - 1) * GAP_X,
+            "height": y + (40 if any(x["back"] for x in edges) else 0), "edges": edges}
+
+
+def edge_path(a, b, back: bool, via=None) -> str:
+    x1, y1, x2, y2 = a[0] + W, a[1] + H / 2, b[0], b[1] + H / 2
+    if via is not None:
+        c = GAP_X / 2
+        return (f"M{x1:.0f} {y1:.0f} C{x1 + c:.0f} {y1:.0f} {x1 + c:.0f} {via:.0f} {x1 + 2 * c:.0f} {via:.0f} "
+                f"L{x2 - 2 * c:.0f} {via:.0f} C{x2 - c:.0f} {via:.0f} {x2 - c:.0f} {y2:.0f} {x2 - 6:.0f} {y2:.0f}")
+    if back or x2 <= x1:  # a loop: leave by the bottom, come back under the boxes
+        x1, y1, x2, y2 = a[0] + W / 2, a[1] + H, b[0] + W / 2, b[1] + H
+        drop = max(y1, y2) + GAP_Y + 24
+        return f"M{x1:.0f} {y1:.0f} C{x1:.0f} {drop:.0f} {x2:.0f} {drop:.0f} {x2:.0f} {y2 + 6:.0f}"
+    c = max(24, (x2 - x1) / 2)
+    return f"M{x1:.0f} {y1:.0f} C{x1 + c:.0f} {y1:.0f} {x2 - c:.0f} {y2:.0f} {x2 - 6:.0f} {y2:.0f}"
+
+
+# ---- the page ----
+
+CSS = """
+:root{--bg:#f6f4ef;--surface:#fffefb;--ink:#1d1b16;--muted:#676154;--rule:#d9d4c7;--band:#efece4;
+--accent:#a2410d;--accent-bg:#fbe9dc;--line:#8c8576;--done:#8a8473}
+@media (prefers-color-scheme:dark){:root{--bg:#16150f;--surface:#211f18;--ink:#eeeadf;--muted:#a59e8c;--rule:#3a372c;
+--band:#1c1a14;--accent:#f0a373;--accent-bg:#3b2414;--line:#8c8576;--done:#7d7767}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,sans-serif}
+main{max-width:1120px;margin:0 auto;padding:48px 24px 96px}
+h1{font:600 32px/1.2 Charter,Georgia,serif;margin:0 0 8px}
+h2{font:600 17px/1.3 system-ui,sans-serif;margin:48px 0 12px}
+.meta,.muted{color:var(--muted);font-size:13px}
+.meta code,.mono,.tag{font-family:ui-monospace,Menlo,monospace}
+.sum{font-size:17px;margin:16px 0 24px}
+.sum b{color:var(--accent)}
+.frame{overflow:auto;border:1px solid var(--rule);border-radius:8px;background:var(--surface);position:relative;left:50%;
+transform:translateX(-50%);width:max-content;min-width:100%;max-width:calc(100vw - 48px)}
+.canvas{position:relative}
+.band{position:absolute;left:0;right:0;border-top:1px solid var(--rule)}
+.band:nth-of-type(odd){background:var(--band)}
+.band span{position:sticky;left:0;z-index:2;display:block;width:152px;height:100%;padding:24px 16px;font-weight:600;font-size:13px;
+overflow-wrap:anywhere;background:inherit}
+.band:nth-of-type(even) span{background:var(--surface)}
+.col{position:absolute;top:0;height:32px;line-height:32px;font-size:13px;color:var(--muted);text-align:center}
+svg{position:absolute;left:0;top:0;pointer-events:none}
+svg path{fill:none;stroke:var(--line);stroke-width:1.5}
+svg path.back{stroke-dasharray:5 4}
+svg text{font:13px system-ui,sans-serif;fill:var(--muted);text-anchor:middle;paint-order:stroke;stroke:var(--surface);stroke-width:4px}
+#arrow path{fill:var(--line);stroke:none}
+.node{position:absolute;width:216px;height:80px;padding:8px 12px;text-align:left;display:flex;flex-direction:column;gap:4px;font:inherit;color:inherit;cursor:pointer;
+background:var(--bg);border:1px solid var(--line);border-radius:8px;overflow:hidden}
+.node:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.top{display:flex;justify-content:space-between;gap:8px;font-size:13px;color:var(--muted);white-space:nowrap}
+.top{width:100%}
+.tag{overflow:hidden;text-overflow:ellipsis}
+.label{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;font-size:15px;line-height:1.3;overflow-wrap:anywhere}
+.node.notag .label{-webkit-line-clamp:3}
+.s-ready{border:2px solid var(--accent);background:var(--accent-bg);padding:7px 11px}
+.s-ready .chip{color:var(--accent);font-weight:600}
+.s-doing{border:2px solid var(--ink);padding:7px 11px}
+.s-doing .chip{color:var(--ink);font-weight:600}
+.s-done{border-style:dashed;border-color:var(--done)}
+.s-done .label{color:var(--muted);text-decoration:line-through}
+.dim .node:not(.on){opacity:.28}
+.dim svg path:not(.on){opacity:.15}
+.node.sel{box-shadow:0 0 0 3px var(--accent)}
+svg path.on{stroke:var(--accent);stroke-width:2}
+#detail{min-height:96px;padding:16px 0;border-bottom:1px solid var(--rule)}
+#detail h3{font:600 17px/1.3 system-ui,sans-serif;margin:0 0 4px}
+#detail dl{display:grid;grid-template-columns:136px 1fr;gap:4px 16px;margin:8px 0 0}
+#detail dt{color:var(--muted);font-size:13px}
+#detail dd{margin:0;min-width:0;overflow-wrap:anywhere}
+ul{padding-left:20px;margin:0}
+li{margin:4px 0}
+.legend{display:flex;flex-wrap:wrap;gap:8px 24px;margin:12px 0 0}
+table{border-collapse:collapse;width:100%}
+td,th{text-align:left;padding:8px 16px 8px 0;border-bottom:1px solid var(--rule);font-weight:400}
+th{color:var(--muted);font-size:13px}
+a{color:var(--accent)}
+@media (max-width:700px){main{padding:24px 16px 64px}h1{font-size:22px}#detail dl{grid-template-columns:1fr}
+.frame{max-width:100%}.band span{position:static}}
+"""
+
+JS = """
+const D=JSON.parse(document.getElementById('data').textContent),by={},up={},down={};
+D.nodes.forEach(n=>{by[n.id]=n;up[n.id]=[];down[n.id]=[]});
+D.edges.forEach(e=>{up[e.to].push(e.from);down[e.from].push(e.to)});
+const reach=(s,g)=>{const seen=new Set([s]),q=[s];while(q.length){for(const t of g[q.pop()])if(!seen.has(t)){seen.add(t);q.push(t)}}return seen};
+const canvas=document.querySelector('.canvas'),detail=document.getElementById('detail'),empty=detail.innerHTML;
+const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const names=l=>l.map(i=>esc((by[i].tag&&D.kind=='roadmap'?by[i].tag+' ':'')+by[i].label)).join('<br>');
+let sel=null;
+function show(id){
+  sel=id===sel?null:id;
+  document.querySelectorAll('.on,.sel').forEach(x=>x.classList.remove('on','sel'));
+  canvas.classList.toggle('dim',!!sel);
+  if(!sel){detail.innerHTML=empty;return}
+  const a=reach(sel,up),b=reach(sel,down),n=by[sel];
+  document.querySelectorAll('.node').forEach(x=>{if(a.has(x.dataset.id)||b.has(x.dataset.id))x.classList.add('on')});
+  document.querySelectorAll('svg path[data-from]').forEach(p=>{const f=p.dataset.from,t=p.dataset.to;
+    if((a.has(f)&&a.has(t))||(b.has(f)&&b.has(t)))p.classList.add('on')});
+  document.querySelector('.node[data-id="'+CSS.escape(sel)+'"]').classList.add('sel');
+  const rows=[];
+  const row=(k,v)=>{if(v)rows.push('<dt>'+esc(k)+'</dt><dd>'+v+'</dd>')};
+  if(D.kind=='roadmap'){row('Status',esc(D.words[n.state]));row('Owner',esc(n.group));
+    row('Starts after',names(up[sel]));row('Also waits on',esc(n.also||''));row('Unblocks',names(down[sel]))}
+  else{row('Part of',esc(n.group));row('What it does',esc(n.note||''));row('Where',n.source?'<span class="mono">'+esc(n.source)+'</span>':'');
+    row('Uses',names(down[sel]));row('Used by',names(up[sel]))}
+  for(const k in n.fields)row(k,esc(n.fields[k]));
+  detail.innerHTML='<h3>'+esc((n.tag&&D.kind=='roadmap'?n.tag+'. ':'')+n.label)+'</h3><dl>'+rows.join('')+'</dl>';
+}
+document.querySelectorAll('.node').forEach(x=>x.addEventListener('click',()=>show(x.dataset.id)));
+const first=decodeURIComponent(location.hash.slice(1));if(by[first])show(first);
+"""
+
+
+def e(text) -> str:
+    return html.escape(str(text), quote=True)
+
+
+def name_of(n: dict, kind: str) -> str:
+    return f"{n['tag']} {n['label']}" if n["tag"] and kind == "roadmap" else n["label"]
+
+
+def summary(spec: dict) -> str:
+    nodes = spec["nodes"]
+    if spec["kind"] != "roadmap":
+        groups = {n["group"] for n in nodes if n["group"]}
+        return f"{len(nodes)} parts" + (f" in {len(groups)} groups" if len(groups) > 1 else "") + f", {len(spec['edges'])} links."
+    count = {s: sum(n["state"] == s for n in nodes) for s in STATUS_TEXT}
+    parts = [f"{count['done']} done" if count["done"] else "", f"{count['doing']} in progress" if count["doing"] else "",
+             f"<b>{count['ready']} can start now</b>" if count["ready"] else "", f"{count['waiting']} waiting" if count["waiting"] else ""]
+    return f"{len(nodes)} items. " + ", ".join(p for p in parts if p) + "."
+
+
+def outline(spec: dict) -> str:
+    """The same facts as text, for a phone, a screen reader or a search in the page."""
+    nodes, kind = spec["nodes"], spec["kind"]
+    by = {n["id"]: n for n in nodes}
+    up = {n["id"]: [x["from"] for x in spec["edges"] if x["to"] == n["id"]] for n in nodes}
+    down = {n["id"]: [x["to"] for x in spec["edges"] if x["from"] == n["id"]] for n in nodes}
+    out = []
+    if kind == "roadmap":
+        for state, head in (("ready", "Can start now"), ("doing", "In progress"), ("waiting", "Waiting"), ("done", "Done")):
+            items = [n for n in nodes if n["state"] == state]
+            if not items:
+                continue
+            out.append(f"<h2>{head}</h2><ul>")
+            for n in items:
+                line = f"<span class=\"mono\">{e(n['tag'])}</span> {e(n['label'])}" if n["tag"] else e(n["label"])
+                line += f" <span class=\"muted\">({e(n['group'])})</span>" if n["group"] else ""
+                waits = [by[d]["tag"] or by[d]["label"] for d in up[n["id"]] if by[d]["state"] != "done"]
+                if state == "waiting":
+                    line += " <span class=\"muted\">waits on " + e(", ".join(waits + ([n["also"]] if n["also"] else []))) + "</span>"
+                elif n["also"] and state != "done":
+                    line += f" <span class=\"muted\">also waits on {e(n['also'])}</span>"
+                out.append(f"<li>{line}</li>")
+            out.append("</ul>")
+        return "".join(out)
+    groups = []
+    for n in nodes:
+        if n["group"] not in groups:
+            groups.append(n["group"])
+    for g in groups:
+        out.append(f"<h2>{e(g) if g else 'Parts'}</h2><ul>")
+        for n in [n for n in nodes if n["group"] == g]:
+            line = f"<b>{e(n['label'])}</b>"
+            line += f" <span class=\"mono muted\">{e(n['source'])}</span>" if n["source"] else ""
+            line += f"<br>{e(n['note'])}" if n["note"] else ""
+            if down[n["id"]]:
+                line += "<br><span class=\"muted\">goes to " + e(", ".join(by[t]["label"] for t in down[n["id"]])) + "</span>"
+            out.append(f"<li>{line}</li>")
+        out.append("</ul>")
+    return "".join(out)
+
+
+def render(spec: dict, made: str, source_text: str) -> str:
+    lay = layout(spec)
+    kind, pos = spec["kind"], lay["pos"]
+    parts = []
+    if lay["banded"]:
+        for b in lay["bands"]:
+            parts.append(f"<div class=\"band\" style=\"top:{b['top']}px;height:{b['height']}px\"><span>{e(b['name']) or 'No owner'}</span></div>")
+    if kind == "roadmap":
+        for d in range(lay["cols"]):
+            x = lay["label_w"] + PAD + d * (W + GAP_X)
+            parts.append(f"<div class=\"col\" style=\"left:{x}px;width:{W}px\">Step {d + 1}</div>")
+    svg = [f"<svg width=\"{lay['width']}\" height=\"{lay['height']}\" aria-hidden=\"true\"><defs><marker id=\"arrow\" "
+           "viewBox=\"0 0 10 10\" refX=\"5\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\">"
+           "<path d=\"M0 0L10 5L0 10z\"/></marker></defs>"]
+    for x in lay["edges"]:
+        a, b = pos[x["from"]], pos[x["to"]]
+        cls = " class=\"back\"" if x["back"] else ""
+        svg.append(f"<path d=\"{edge_path(a, b, x['back'], x['via'])}\" marker-end=\"url(#arrow)\" data-from=\"{e(x['from'])}\" "
+                   f"data-to=\"{e(x['to'])}\"{cls}/>")
+        if x.get("label") and not x["back"]:
+            ty = x["via"] if x["via"] is not None else (a[1] + b[1]) / 2 + H / 2
+            svg.append(f"<text x=\"{(a[0] + W + b[0]) / 2:.0f}\" y=\"{ty - 6:.0f}\">{e(x['label'])}</text>")
+    svg.append("</svg>")
+    parts.append("".join(svg))
+    for n in spec["nodes"]:
+        x, y = pos[n["id"]]
+        chip = f"<span class=\"chip\">{STATUS_TEXT[n['state']]}</span>" if n["state"] else ""
+        top = f"<span class=\"top\"><span class=\"tag\">{e(n['tag'])}</span>{chip}</span>" if n["tag"] or chip else ""
+        cls = "node" + (f" s-{n['state']}" if n["state"] else "") + ("" if top else " notag")
+        parts.append(f"<button class=\"{cls}\" style=\"left:{x}px;top:{y}px\" data-id=\"{e(n['id'])}\" "
+                     f"title=\"{e(n['label'])}\">{top}<span class=\"label\">{e(n['label'])}</span></button>")
+    if kind == "roadmap":
+        legend = ("<span><b>can start</b> everything it starts after is done</span><span><b>waits</b> something before it is open</span>"
+                  "<span>An arrow goes from what comes first to what starts after it.</span>")
+    else:
+        legend = "<span>An arrow goes from a part to what it uses or hands over to.</span>" + (
+            "<span>A dashed arrow closes a loop.</span>" if any(x["back"] for x in lay["edges"]) else "")
+    data = json.dumps({"kind": kind, "nodes": spec["nodes"], "edges": [{"from": x["from"], "to": x["to"]} for x in lay["edges"]],
+                       "words": STATUS_TEXT}, ensure_ascii=False).replace("</", "<\\/")
+    return ("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,"
+            f"initial-scale=1\"><title>{e(spec['title'])}</title><style>{CSS}</style></head><body><main>"
+            f"<h1>{e(spec['title'])}</h1><p class=\"meta\">Drawn {e(made[:16].replace('T', ' '))} UTC from {source_text}. "
+            "<a href=\"index.html\">All maps</a></p>"
+            f"<p class=\"sum\">{summary(spec)}</p>"
+            f"<div class=\"frame\"><div class=\"canvas\" style=\"width:{lay['width']}px;height:{lay['height']}px\">{''.join(parts)}</div></div>"
+            f"<p class=\"legend muted\">{legend}</p>"
+            "<div id=\"detail\"><p class=\"muted\">Select a box to see what comes before it and what it leads to.</p></div>"
+            f"{outline(spec)}"
+            f"<script type=\"application/json\" id=\"data\">{data}</script><script>{JS}</script></main></body></html>\n")
+
+
+def mermaid(spec: dict) -> str:
+    def q(text):
+        return "\"" + str(text).replace("\"", "#quot;") + "\""
+    key = {n["id"]: f"n{k}" for k, n in enumerate(spec["nodes"])}
+    lines, groups = ["flowchart LR"], []
+    for n in spec["nodes"]:
+        if n["group"] not in groups:
+            groups.append(n["group"])
+    for k, g in enumerate(groups):
+        pad = "  "
+        if g and len(groups) > 1:
+            lines.append(f"  subgraph g{k}[{q(g)}]")
+            pad = "    "
+        for n in [n for n in spec["nodes"] if n["group"] == g]:
+            mark = f" ({STATUS_TEXT[n['state']]})" if n["state"] else ""
+            lines.append(f"{pad}{key[n['id']]}[{q(name_of(n, spec['kind']) + mark)}]")
+        if g and len(groups) > 1:
+            lines.append("  end")
+    for x in spec["edges"]:
+        label = f"|{q(x['label'])}|" if x.get("label") else ""
+        lines.append(f"  {key[x['from']]} -->{label} {key[x['to']]}")
+    return "\n".join(lines) + "\n"
+
+
+# ---- the folder of maps ----
+
+def metas(root: Path, folder: Path = None) -> list:
+    out = []
+    folder = folder or atlas_dir(root)
+    for f in sorted(folder.glob("*.json")) if folder.is_dir() else []:
+        try:
+            m = json.loads(f.read_text())
+        except (OSError, ValueError):
+            continue
+        if isinstance(m, dict) and "spec" in m:
+            m["name"] = f.stem
+            out.append(m)
+    return out
+
+
+def stale(meta: dict, root: Path) -> str:
+    """Why a map no longer matches its sources, or an empty string."""
+    for path, digest in meta.get("sources", {}).items():
+        f = root / path
+        if not f.exists():
+            return f"{path} is gone"
+        if digest and sha(f) != digest:
+            return f"{path} changed"
+    return ""
+
+
+def brief_line(root: Path) -> str:
+    """One line for the regent brief. Reads only."""
+    found = metas(root)
+    if not found:
+        return ""
+    names = ", ".join(m["name"] + (" (out of date)" if stale(m, root) else "") for m in found[:6])
+    return (f"**Maps.** {names}{', ...' if len(found) > 6 else ''}. `atlas open NAME` shows one, `atlas refresh` draws them again. "
+            "Read `.majesty/atlas/NAME.json` instead of drawing a map twice.")
+
+
+def write_index(folder: Path, root: Path):
+    rows = []
+    for m in metas(root, folder):
+        rows.append(f"<tr><td><a href=\"{e(m['name'])}.html\">{e(m['spec']['title'])}</a></td><td>{e(m['spec']['kind'])}</td>"
+                    f"<td class=\"mono\">{e(', '.join(list(m.get('sources', {}))[:3]))}</td><td>{e(m['made'][:16].replace('T', ' '))}</td></tr>")
+    (folder / "index.html").write_text(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,"
+        f"initial-scale=1\"><title>Maps of {e(root.name)}</title><style>{CSS}</style></head><body><main><h1>Maps of {e(root.name)}</h1>"
+        "<p class=\"meta\">Local drawings, never committed. <code>atlas list</code> says which ones are out of date.</p>"
+        "<table><tr><th>Map</th><th>Kind</th><th>Drawn from</th><th>Drawn (UTC)</th></tr>" + "".join(rows) + "</table></main></body></html>\n")
+
+
+def save(root: Path, name: str, spec: dict, sources: dict, args: dict, out=None) -> Path:
+    folder = Path(out) if out else atlas_dir(root)
+    folder.mkdir(parents=True, exist_ok=True)
+    if not out and not (folder / ".gitignore").exists():
+        (folder / ".gitignore").write_text("*\n")
+    made = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+    cited = ", ".join(f"<code>{e(s)}</code>" for s in list(sources)[:3]) + (f" and {len(sources) - 3} more" if len(sources) > 3 else "")
+    page = folder / f"{name}.html"
+    page.write_text(render(spec, made, cited or "what the agent read"))
+    (folder / f"{name}.json").write_text(json.dumps(
+        {"version": 1, "made": made, "sources": sources, "args": args, "spec": spec}, indent=1, ensure_ascii=False) + "\n")
+    write_index(folder, root)
+    return page
+
+
+def report(page: Path, spec: dict, open_it: bool):
+    nodes = spec["nodes"]
+    print(f"atlas: {page}")
+    line = re.sub(r"</?b>", "", summary(spec))
+    ready = [n["tag"] or n["label"] for n in nodes if n["state"] == "ready"]
+    print(f"  {line}" + (f" Start with {', '.join(ready[:8])}{', ...' if len(ready) > 8 else ''}." if ready else ""))
+    also = [f"{n['tag'] or n['label']} ({n['also']})" for n in nodes if n.get("also")]
+    if also:
+        print(f"  waits on something that is not an item of the roadmap: {'; '.join(also[:6])}")
+    if open_it:
+        open_page(page)
+
+
+def open_page(page: Path):
+    import webbrowser
+    webbrowser.open(page.resolve().as_uri())
+
+
+def draw_roadmap(root: Path, file, name, show_all, out=None) -> tuple:
+    spec, srcs = build_roadmap(root, file, show_all)
+    sources = {rel(s, root): sha(s) for s in srcs}
+    args = {"file": rel(root / file, root) if file else None, "all": bool(show_all)}
+    return save(root, name or "roadmap", spec, sources, args, out), spec
+
+
+def draw_map(root: Path, raw, name, out=None) -> tuple:
+    problems = check_spec(raw, root)
+    if problems:
+        raise Refused("the map was not drawn.\n" + "\n".join(f"  - {p}" for p in problems))
+    spec = clean_spec(raw)
+    sources = {n["source"]: "" for n in spec["nodes"] if n["source"]}
+    return save(root, name, spec, sources, {}, out), spec
+
+
+# ---- commands ----
+
+def cmd_roadmap(args) -> int:
+    root = project_root()
+    file = rel(Path(args.file), root) if args.file else None
+    page, spec = draw_roadmap(root, file, slug(args.name) if args.name else None, args.all, args.out)
+    report(page, spec, args.open)
+    return 0
+
+
+def cmd_draw(args) -> int:
+    root = project_root()
+    try:
+        raw = json.loads(sys.stdin.read() if args.spec == "-" else Path(args.spec).read_text())
+    except (OSError, ValueError) as err:
+        raise Refused(f"cannot read the graph ({err})")
+    name = slug(args.name or (raw.get("title") if isinstance(raw, dict) and args.spec == "-" else Path(args.spec).stem) or "map")
+    page, spec = draw_map(root, raw, name, args.out)
+    report(page, spec, args.open)
+    return 0
+
+
+def cmd_list(args) -> int:
+    root = project_root()
+    found = metas(root)
+    if not found:
+        print("atlas: no map yet. `atlas roadmap` draws the roadmap, `atlas draw SPEC` a map of the code.")
+        return 0
+    for m in found:
+        why = stale(m, root)
+        print(f"{m['name']:16} {m['spec']['kind']:8} {m['made'][:10]}  {m['spec']['title']}" + (f"  (out of date, {why})" if why else ""))
+    print(f"open: {atlas_dir(root) / 'index.html'}")
+    return 0
+
+
+def cmd_open(args) -> int:
+    root = project_root()
+    page = atlas_dir(root) / (f"{slug(args.name)}.html" if args.name else "index.html")
+    if not page.is_file():
+        raise Refused(f"no map named {args.name}. `atlas list` shows them" if args.name else "no map yet")
+    print(f"atlas: {page}")
+    open_page(page)
+    return 0
+
+
+def cmd_refresh(args) -> int:
+    root = project_root()
+    found = [m for m in metas(root) if not args.names or m["name"] in [slug(n) for n in args.names]]
+    if not found:
+        raise Refused("no such map. `atlas list` shows them")
+    code = 0
+    for m in found:
+        try:
+            if m["spec"]["kind"] == "roadmap":
+                page, spec = draw_roadmap(root, m["args"].get("file"), m["name"], m["args"].get("all"))
+            else:
+                raw = {"title": m["spec"]["title"], "edges": m["spec"]["edges"], "nodes": m["spec"]["nodes"]}
+                page, spec = draw_map(root, raw, m["name"])
+            report(page, spec, False)
+        except Refused as err:
+            print(f"atlas: {m['name']}: {err}", file=sys.stderr)
+            code = 1
+    return code
+
+
+def cmd_mermaid(args) -> int:
+    root = project_root()
+    for m in metas(root):
+        if m["name"] == slug(args.name):
+            print(mermaid(m["spec"]), end="")
+            return 0
+    raise Refused(f"no map named {args.name}. `atlas list` shows them")
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="atlas", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("roadmap")
+    p.add_argument("file", nargs="?")
+    p.add_argument("--all", action="store_true", help="also draw finished tasks nothing waits on")
+    p.set_defaults(fn=cmd_roadmap)
+    d = sub.add_parser("draw")
+    d.add_argument("spec")
+    d.set_defaults(fn=cmd_draw)
+    for x in (p, d):
+        x.add_argument("--name")
+        x.add_argument("--out", help="write to this folder instead of .majesty/atlas")
+        x.add_argument("--open", action="store_true")
+    sub.add_parser("list").set_defaults(fn=cmd_list)
+    o = sub.add_parser("open")
+    o.add_argument("name", nargs="?")
+    o.set_defaults(fn=cmd_open)
+    r = sub.add_parser("refresh")
+    r.add_argument("names", nargs="*")
+    r.set_defaults(fn=cmd_refresh)
+    m = sub.add_parser("mermaid")
+    m.add_argument("name")
+    m.set_defaults(fn=cmd_mermaid)
+    args = ap.parse_args(argv)
+    try:
+        return args.fn(args)
+    except Refused as err:
+        print(f"atlas: {err}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

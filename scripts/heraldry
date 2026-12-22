@@ -1,0 +1,643 @@
+#!/usr/bin/env python3
+"""heraldry: no AI attribution and no planning IDs in commits or pull requests.
+
+Claude Code and Cursor add "Co-Authored-By" trailers and "Generated with"
+footers by default. heraldry removes or refuses them, whichever agent or
+person writes the commit. Human co-authors are kept.
+
+Commit messages, PR titles and bodies, and new branch names are read by people
+who never saw the plan, so the agent hook also refuses a task, requirement or
+milestone ID there.
+
+  heraldry strip FILE                   remove AI attribution lines from a commit message (git commit-msg hook)
+  heraldry check [FILE]                 exit 1 and list the lines if a text (FILE or stdin) carries AI attribution
+  heraldry hook <claude|codex|cursor|antigravity> pre-tool
+                                        agent hook before a shell command: refuse `git commit` and
+                                        `gh pr create|edit` whose message or body carries AI attribution or
+                                        a planning ID, and a new branch named after a planning ID
+  heraldry git-hook [--force]           install the commit-msg hook in the current repository
+
+The agent hook also holds the team's own process, read from CONTRIBUTING.md at
+the moment of the command. When that file gives a commit format such as
+`<type>: <description>` or names Conventional Commits, a commit subject in
+another shape is refused. A pull request opened as a draft is refused unless
+CONTRIBUTING.md asks for drafts. `.majesty/team.json` overrides both, with
+"commit" (a regular expression for the subject, or null for no rule) and
+"draft_prs" (true or false).
+
+A `git commit` on the default branch is refused in a repository that has a
+remote, since work reaches that branch through a pull request. The first commit
+of a repository passes, and so does a command that creates or switches branch
+before it commits. "commit_on_default": true in .majesty/team.json turns that
+off, for a project whose owner commits straight to main.
+
+In a project with a .majesty/ folder, `gh pr create` is also refused until
+`squire review` recorded a fresh-eyes review for HEAD, or said the branch needs
+no other and only files it read changed since. "review": false in
+.majesty/team.json turns that off.
+
+Someone who wants AI tools credited sets "attribution": "allow" in
+~/.majesty/preferences.json. The attribution lines are then left alone, and
+every other rule here still holds.
+
+Every check judges the checkout the command runs in. A leading `cd DIR`, with
+DIR read from the command's own `NAME=value` assignments, moves it there, so
+work in a git worktree is not judged against the main checkout. For
+`gh pr create --head BRANCH`, the review is read from the worktree that holds
+BRANCH and compared with that branch's tip.
+"""
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import castle as C  # noqa: E402
+import ledger as L  # noqa: E402
+import realms as R  # noqa: E402
+
+AI = r"(claude|anthropic|cursor|codex|openai|chatgpt|\bgpt|copilot|gemini|devin|windsurf|aider)"
+LINE_PATTERNS = [
+    re.compile(r"^\s*co-authored-by:.*" + AI, re.I),
+    re.compile(r"^\s*claude-session:", re.I),
+    re.compile(r"(generated|made|created|written|built)\s+(with|by|using)\s+\[?\W*" + AI, re.I),
+]
+HOOK_MARK = "heraldry strip"
+# git and gh accept global options before the subcommand: git -c k=v -C dir commit, gh -R o/r pr create
+GIT_COMMIT = re.compile(r"\bgit(\s+(-[cC]\s+\S+|--[\w-]+(=\S+)?|-[A-Za-z]+))*\s+commit\b")
+GH_PR = re.compile(r"\bgh(\s+(-R\s+\S+|--[\w-]+(=\S+)?))*\s+pr\s+(create|edit)\b")
+REASON = ("heraldry: this {what} carries AI attribution ({line}). The user does not allow "
+          "Co-Authored-By trailers or 'Generated with' lines from AI tools. Remove them and run it again.")
+BRANCH = re.compile(r"\bgit(?:\s+(?:-[cC]\s+\S+|--[\w-]+(?:=\S+)?))*\s+"
+                    r"(?:(?:checkout|switch)\s+-[bBcC]\s+|branch\s+(?:-[mM]\s+(?:(?!-)\S+\s+)?)?)((?!-)[^\s;&|]+)")
+ID_REASON = ("heraldry: this {what} uses a planning ID ({found}). Commit messages, PR titles and branch names are read "
+             "by people who never saw the plan. Say what changed in plain words and run it again.")
+
+
+def attribution_lines(text: str) -> list:
+    return [line.strip() for line in text.splitlines() if any(p.search(line) for p in LINE_PATTERNS)]
+
+
+def strip(text: str) -> str:
+    kept = [line for line in text.splitlines() if not any(p.search(line) for p in LINE_PATTERNS)]
+    while kept and not kept[-1].strip():
+        kept.pop()
+    return "\n".join(kept) + "\n"
+
+
+def cmd_strip(args) -> int:
+    path = Path(args.file)
+    text = path.read_text(errors="replace")
+    cleaned = strip(text)
+    if cleaned != text and attribution_lines(text) and not R.attribution_allowed():
+        path.write_text(cleaned)
+        R.log_event(Path.cwd(), "git", "strip", attribution_lines(text)[0][:80], rule="heraldry.strip")
+    return 0
+
+
+def cmd_check(args) -> int:
+    text = Path(args.file).read_text(errors="replace") if args.file else sys.stdin.read()
+    found = attribution_lines(text)
+    for line in found:
+        print(f"  {line}")
+    return 1 if found else 0
+
+
+def shell_command(agent: str, payload: dict) -> str:
+    if agent == "cursor":
+        return str(payload.get("command") or "")
+    if agent == "antigravity":
+        return str(((payload.get("toolCall") or {}).get("args") or {}).get("CommandLine") or "")
+    cmd = (payload.get("tool_input") or {}).get("command", "")
+    return " ".join(cmd) if isinstance(cmd, list) else str(cmd)
+
+
+def shell_words(command: str) -> list:
+    """The words of a shell command as the shell reads them. When quoting breaks further on (an apostrophe in a heredoc
+    of a later command), the words read before the break are kept, so `-m "feat: x"` still reads as one word."""
+    try:
+        return shlex.split(command)
+    except ValueError:
+        pass
+    lexer = shlex.shlex(command, posix=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    words = []
+    try:
+        for word in lexer:
+            words.append(word)
+    except ValueError:
+        pass
+    return words
+
+
+HEREDOC = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_]\w*)\1")
+
+
+def publishing_command(command: str, start: int) -> str:
+    """The one command that starts at start, up to the &&, ||, ;, | or line end that ends it in the shell. Quotes,
+    $( ) and heredoc bodies are read whole, so a message that holds those characters is kept entire. Other commands
+    chained before or after are left out, so their text is not taken for the message. When the end cannot be told,
+    the rest of the command line is kept."""
+    opaque = []  # (start, end) of heredoc bodies, which the shell does not parse
+    for m in HEREDOC.finditer(command, start):
+        end = re.compile(rf"^[ \t]*{re.escape(m.group(2))}[ \t]*$", re.M).search(command, m.end())
+        if not end:
+            return command[start:]
+        opaque.append((m.end(), end.end()))
+    i, quote, depth = start, None, 0
+    while i < len(command):
+        body = next((e for s, e in opaque if s <= i < e), None)
+        if body:
+            i = body
+            continue
+        c = command[i]
+        if c == "\\" and quote != "'":
+            i += 2
+            continue
+        if quote == "'":
+            quote = None if c == "'" else quote
+        elif c == "$" and command.startswith("$(", i):
+            depth += 1
+            i += 2
+            continue
+        elif depth and c == ")":
+            depth -= 1
+        elif quote == '"':
+            quote = None if c == '"' else quote
+        elif c in "'\"":
+            quote = c
+        elif not depth and (c in ";|\n" or command.startswith("&&", i)):
+            return command[start:i]
+        i += 1
+    return command[start:]
+
+
+def quotes_masked(command: str) -> str:
+    """The command with heredoc bodies and quoted text blanked out with _, keeping every position, so a match in it is a
+    command the shell runs and its offset still points into the command itself."""
+    out = list(command)
+
+    def blank(a, b):
+        for k in range(a, b):
+            if out[k] != "\n":
+                out[k] = "_"  # not a space, so a quoted option value still reads as one word
+    for m in re.finditer(r"<<-?\s*['\"]?(\w+)['\"]?.*?^\s*\1\s*$", command, re.S | re.M):
+        blank(m.start(), m.end())
+    for m in re.finditer(r"'[^']*'|\"(?:\\.|[^\"\\])*\"", "".join(out)):
+        blank(m.start(), m.end())
+    return "".join(out)
+
+
+def texts_to_check(command: str, cwd: str, files_only: bool = False) -> list:
+    """(what, text) pairs: the commit message or PR body a shell command would publish, then the files it names.
+    files_only leaves out the command's own text, which planning_id_problem reads step by step."""
+    if not (GIT_COMMIT.search(command) or GH_PR.search(command)):
+        return []
+    what = "commit message" if GIT_COMMIT.search(command) else "pull request body"
+    starts = sorted({m.start() for rx in (GIT_COMMIT, GH_PR) for m in rx.finditer(command)})
+    texts = [] if files_only else [(what, publishing_command(command, s).replace("\\n", "\n")) for s in starts]
+    words = shell_words(command)
+    for i, w in enumerate(words):
+        path = None
+        if w in ("--body-file", "-F", "--file") and i + 1 < len(words):
+            path = words[i + 1]
+        elif w.startswith(("--body-file=", "--file=")):
+            path = w.split("=", 1)[1]
+        if path and path != "-":
+            p = Path(path) if os.path.isabs(path) else Path(cwd) / path
+            try:
+                texts.append((what, p.read_text(errors="replace")))
+            except OSError:
+                pass
+    return texts
+
+
+ASSIGNMENT = re.compile(r"^[A-Za-z_]\w*=")
+SEGMENT_END = re.compile(r"&&|\|\||[;&|\n]")
+WORKS_IN_REPO = re.compile(GIT_COMMIT.pattern + "|" + GH_PR.pattern + r"|\bgit\b[^;&|\n]*\b(?:checkout|switch|branch)\b")
+
+
+def expand(word: str, values: dict, cwd: str):
+    """A shell word with ~ and $NAME read from the command's own assignments, as a path from cwd. None when it holds
+    something only the shell knows, such as a command substitution or a variable set elsewhere."""
+    if "$(" in word or "`" in word:
+        return None
+    unknown = []
+
+    def value(m):
+        name = m.group(1) or m.group(2)
+        if name in values:
+            return values[name]
+        if name in ("HOME", "PWD"):
+            return os.path.expanduser("~") if name == "HOME" else cwd
+        unknown.append(name)
+        return ""
+    text = re.sub(r"\$\{(\w+)\}|\$(\w+)", value, word)
+    if unknown:
+        return None
+    text = os.path.expanduser(text)
+    return os.path.normpath(text if os.path.isabs(text) else os.path.join(cwd, text))
+
+
+def command_cwd(command: str, cwd: str):
+    """(directory, assignments) where the command's git or gh step runs. Agents often run `cd ../worktree && git commit`
+    or `W=../wt; cd $W && gh pr create`, so the hook's cwd is the session's checkout, not the one being committed."""
+    values = {}
+    found = WORKS_IN_REPO.search(command)
+    if not found:
+        return cwd, values
+    for segment in SEGMENT_END.split(command[:found.start()]):
+        try:
+            words = shlex.split(segment)
+        except ValueError:
+            continue
+        if words and words[0] == "export":
+            words = words[1:]
+        if words and all(ASSIGNMENT.match(w) for w in words):
+            for w in words:
+                name, val = w.split("=", 1)
+                values[name] = val
+        elif len(words) >= 2 and words[0] in ("cd", "pushd") and not words[1].startswith("-"):
+            there = expand(words[1], values, cwd)
+            if there and os.path.isdir(there):
+                cwd = there
+    return cwd, values
+
+
+def outside_quotes(command: str) -> str:
+    """The command with heredocs and quoted text removed, so words inside them are not taken for commands."""
+    text = re.sub(r"<<-?\s*['\"]?(\w+)['\"]?.*?^\s*\1\s*$", "", command, flags=re.S | re.M)
+    return re.sub(r"'[^']*'|\"(?:\\.|[^\"\\])*\"", "''", text)
+
+
+def planning_id_problem(command: str, cwd: str):
+    """A reason to refuse, when a command would publish a planning ID. Never raises, since it runs before every command."""
+    words = shell_words(command)
+    try:
+        out = subprocess.run(["git", "-C", cwd, "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+        root = Path(out.stdout.strip() if out.returncode == 0 else cwd)
+        plain = outside_quotes(command)
+        names = [m.group(1) for m in BRANCH.finditer(plain)]
+        if GH_PR.search(plain):
+            names += [words[i + 1] for i, w in enumerate(words[:-1]) if w in ("--head", "-H")]
+        for name in names:
+            found = L.planning_id(name, root, branch=True)
+            if found:
+                return ID_REASON.format(what="branch name", found=found)
+        if not (GIT_COMMIT.search(plain) or GH_PR.search(plain)):
+            return None
+        what = "commit message" if GIT_COMMIT.search(plain) else "pull request"
+        texts = [t for _, t in texts_to_check(command, cwd, files_only=True)]  # the command's own words come next
+        # Only the commit or PR step's own flags: `gh issue comment --body` chained after it is not published by git.
+        masked = quotes_masked(command)
+        for start in sorted({m.start() for rx in (GIT_COMMIT, GH_PR) for m in rx.finditer(masked)}):
+            step = shell_words(publishing_command(command, start))
+            for i, w in enumerate(step):
+                if i + 1 < len(step) and (w in ("-m", "--message", "--title", "-t", "--body", "-b")
+                                          or re.fullmatch(r"-[a-zA-Z]+m", w)):
+                    texts.append(step[i + 1])
+                elif w.startswith(("--message=", "--title=", "--body=")):
+                    texts.append(w.split("=", 1)[1])
+        for text in texts:
+            found = L.planning_id(text, root)
+            if found:
+                return ID_REASON.format(what=what, found=found)
+    except (OSError, ValueError, SystemExit):
+        pass
+    return None
+
+
+CONVENTIONAL_TYPES = ("feat", "fix", "docs", "style", "refactor", "perf", "test", "build", "ci", "chore", "revert")
+CONTRIBUTING_PLACES = ("", "docs", ".github")
+FORMAT_LINE = re.compile(r"<type>\s*(\(\s*<[^>]+>\s*\))?\s*:|\btype\(scope\)\s*:|conventional[\s-]+commits?|commits? conventionnels?", re.I)
+TYPES_LINE = re.compile(r"\btypes?\b(?!>\s*/)[^\n]*`", re.I)  # `<type>/<slug>` names a branch, not the types
+FILE_PATH = re.compile(r"[\w.-]*(/[\w.-]+)*/[\w-]+\.\w+")  # docs in docs/GIT_WORKFLOW.md is a path, not a type
+DRAFT_ASKED = re.compile(r"\b(draft|brouillon)s?\b", re.I)
+NOT_A_SUBJECT = re.compile(r"^(Merge |Revert |fixup! |squash! |amend! )")
+HEREDOC_VALUE = re.compile(r"^\$\(\s*cat\s*<<-?\s*['\"]?(\w+)['\"]?[^\n]*\n(.*?)\n?\s*\1\s*\)\s*$", re.S)
+COMMIT_REASON = ("heraldry: this commit subject ({subject}) does not follow the format in {source}, which is "
+                 "{shape}. Rewrite the subject and run it again.")
+DRAFT_REASON = ("heraldry: this pull request would open as a draft. {source} does not ask for drafts, and the user "
+                "wants pull requests opened ready for review. Run it again without --draft.")
+
+
+def contributing(root: Path):
+    """(path, text) of the project's contributing guide, or (None, "")."""
+    for place in CONTRIBUTING_PLACES:
+        folder = root / place
+        try:
+            names = sorted(p for p in folder.iterdir() if p.is_file() and p.stem.lower() == "contributing")
+        except OSError:
+            continue
+        for p in names:
+            try:
+                return p, p.read_text(errors="replace")
+            except OSError:
+                pass
+    return None, ""
+
+
+def team_rules(root: Path) -> dict:
+    """The team's process for commits and pull requests. commit is a pattern for the subject, or None for no rule."""
+    path, text = contributing(root)
+    source = str(path.relative_to(root)) if path else "the project"
+    rules = {"commit": None, "types": [], "draft_prs": bool(DRAFT_ASKED.search(text)), "source": source}
+    if FORMAT_LINE.search(text):
+        types = []
+        for line in text.splitlines():
+            if TYPES_LINE.search(line):  # backticked words are the team's own types, bare ones count when usual
+                types += [w for w in re.findall(r"`([a-z]{2,12})`", line) if w not in ("type", "types", "scope")]
+                types += [w for w in re.findall(r"[a-z]+", FILE_PATH.sub(" ", line)) if w in CONVENTIONAL_TYPES]
+        types = list(dict.fromkeys(types)) or list(CONVENTIONAL_TYPES)
+        rules["types"] = types
+        rules["commit"] = r"^(" + "|".join(types) + r")(\([^)]+\))?!?: \S"
+    try:
+        own = json.loads((root / ".majesty" / "team.json").read_text())
+    except (OSError, ValueError):
+        own = {}
+    rules["own"] = own if isinstance(own, dict) else {}
+    if isinstance(own, dict):
+        if "commit" in own and (own["commit"] is None or isinstance(own["commit"], str)):
+            rules["commit"], rules["types"], rules["source"] = own["commit"], [], ".majesty/team.json"
+        if isinstance(own.get("draft_prs"), bool):
+            rules["draft_prs"] = own["draft_prs"]
+    return rules
+
+
+def commit_subject(words: list, cwd: str):
+    """The first line of the message a `git commit` command carries, or None when it carries none."""
+    # Seen in use: `pytest -m timing ...; git commit -m "fix: ..."` was refused for the subject "timing"
+    words = words[next((i for i, w in enumerate(words) if i and w == "commit" and "git" in words[:i]), 0):]
+    for i, w in enumerate(words):
+        value = None
+        if i + 1 < len(words) and (w in ("-m", "--message") or re.fullmatch(r"-[a-zA-Z]+m", w)):
+            value = words[i + 1]
+        elif w.startswith("--message="):
+            value = w.split("=", 1)[1]
+        elif (w in ("-F", "--file") and i + 1 < len(words)) or w.startswith("--file="):
+            path = w.split("=", 1)[1] if "=" in w else words[i + 1]
+            try:
+                value = (Path(path) if os.path.isabs(path) else Path(cwd) / path).read_text(errors="replace")
+            except OSError:
+                return None
+        if value is not None:
+            inner = HEREDOC_VALUE.match(value)
+            lines = (inner.group(2) if inner else value).replace("\\n", "\n").strip().splitlines()
+            return lines[0].strip() if lines else None
+    return None
+
+
+DEFAULT_REASON = ("heraldry: this commit would land on {branch}, the default branch. Work reaches it through a pull "
+                  "request. Create a branch first with `git switch -c <plain-words-for-the-change>` (your uncommitted "
+                  "changes come along), then commit there. Only the user can allow commits on {branch}, with "
+                  "\"commit_on_default\": true in .majesty/team.json.")
+GIT_OPTS = r"\bgit(?:\s+(?:-[cC]\s+\S+|--[\w-]+(?:=\S+)?))*\s+"
+MOVES_BRANCH = re.compile(GIT_OPTS + r"(?:(?:checkout|switch)((?:\s+-\S+)*)\s+((?!-)[^\s;&|]+)|worktree\s+add\b)")
+OTHER_REPO = re.compile(r"\bgit(?:\s+(?:-c\s+\S+|--[\w-]+(?:=\S+)?))*\s+-C\s+(\S+)[^;&|]*\bcommit\b")
+
+
+def default_branch_problem(plain: str, root: Path, own: dict, command: str = "", cwd: str = "."):
+    """A reason to refuse a commit made straight on the default branch of a repository with a remote."""
+    if own.get("commit_on_default") is True:
+        return None
+    named = OTHER_REPO.search(command)
+    if named:  # `git -C dir commit` commits in the repository that dir is in, which can be this one
+        there = expand(named.group(1).strip("'\""), command_cwd(command, cwd)[1], cwd)
+        if there is None:
+            return None
+        top = subprocess.run(["git", "-C", there, "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+        if top.returncode != 0:
+            return None
+        root = Path(top.stdout.strip())
+
+    def run(*args):
+        out = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True)
+        return out.stdout.strip() if out.returncode == 0 else ""
+    branch = run("symbolic-ref", "--short", "-q", "HEAD")
+    if not branch or not run("remote") or not run("rev-parse", "-q", "--verify", "HEAD"):
+        return None  # detached, local-only, or the first commit
+    default = run("symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD").split("/", 1)[-1]
+    if not default:
+        default = next((b for b in ("main", "master") if run("rev-parse", "-q", "--verify", f"refs/remotes/origin/{b}")), "")
+    default = default or "main"
+    moves = list(MOVES_BRANCH.finditer(plain[:GIT_COMMIT.search(plain).start()]))
+    if moves:  # the command picks its branch before it commits: judge the branch it lands on
+        last = moves[-1]
+        if last.group(2) is None or re.search(r"\s(-[bBcC]|--create|--orphan)\b", last.group(1) or ""):
+            return None  # a new branch or a worktree
+        if run("rev-parse", "-q", "--verify", f"refs/heads/{last.group(2)}"):
+            branch = last.group(2)  # anything else is a path being restored, and the branch stays
+    return DEFAULT_REASON.format(branch=branch) if branch == default else None
+
+
+def team_problem(command: str, cwd: str):
+    """A reason to refuse, when a command breaks the team's process. Never raises, since it runs before every command."""
+    try:
+        plain = outside_quotes(command)
+        commit, pr = GIT_COMMIT.search(plain), re.search(r"\bgh\b.*\bpr\s+create\b", plain)
+        if not (commit or pr):
+            return None
+        out = subprocess.run(["git", "-C", cwd, "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+        root = Path(out.stdout.strip() if out.returncode == 0 else cwd)
+        rules = team_rules(root)
+        words = shell_words(command)
+        if pr and not rules["draft_prs"] and re.search(r"\s(--draft|-d)(\s|=|$)", re.split(r"&&|\|\||[;|]", plain[pr.end():])[0] + " "):
+            return DRAFT_REASON.format(source=rules["source"])
+        if commit:
+            found = default_branch_problem(plain, root, rules["own"], command, cwd)
+            if found:
+                return found
+        if commit and rules["commit"]:
+            subject = commit_subject(words, cwd)
+            if subject and not NOT_A_SUBJECT.match(subject) and not re.search(rules["commit"], subject):
+                shape = ("`<type>: <description>` with one of these types. " + ", ".join(rules["types"])
+                         if rules["types"] else "a subject matching " + rules["commit"])
+                return COMMIT_REASON.format(subject=subject[:80], source=rules["source"], shape=shape)
+    except (OSError, ValueError, re.error):
+        pass
+    return None
+
+
+REVIEW_REASON = ("heraldry: no fresh-eyes review is recorded for this commit (a review covers the commit it ran on, "
+                 "so run it again after the last commit, until it says no other is needed). Run `squire review`, fix each finding "
+                 "or say in the PR body why it is not a problem, then open the pull request. If no reviewer can run "
+                 "here, run `squire review --not \"<reason>\"` and say so in the PR body.")
+
+
+def settled(root: Path, review: dict, head: str, branch: str) -> bool:
+    """Whether squire called this very branch's reviews finished, and every commit since only touches files that
+    review read. Anything it cannot tell is not settled."""
+    def git(*args):
+        return subprocess.run(["git", "-C", str(root), "-c", "core.quotepath=off", *args], capture_output=True, text=True)
+
+    read, seen = review.get("files"), review.get("head")
+    if review.get("settled") is not True or not isinstance(read, list) or not isinstance(seen, str) \
+            or review.get("branch") != branch or git("merge-base", "--is-ancestor", seen, head).returncode != 0:
+        return False
+    born = C.branch_born(root, branch)
+    try:
+        at = dt.datetime.fromisoformat(str(review.get("at")).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return False
+    if born is None or at < born:  # an older branch of the same name
+        return False
+    for ref in ("origin/HEAD", "origin/main", "origin/master", "main", "master"):
+        if git("merge-base", "--is-ancestor", seen, ref).returncode == 0:  # that work landed, and this is new work
+            return False
+    new = C.unread_since(root, seen, head)
+    return new is not None and new <= set(read)
+
+
+def review_problem(command: str, cwd: str):
+    """A reason to refuse a new pull request nobody but its author has looked at. Never raises."""
+    try:
+        if not re.search(r"\bgh\b.*\bpr\s+create\b", outside_quotes(command)):
+            return None
+        out = subprocess.run(["git", "-C", cwd, "rev-parse", "--show-toplevel", "HEAD"], capture_output=True, text=True)
+        if out.returncode != 0:
+            return None
+        top, head = out.stdout.splitlines()[:2]  # a project path can hold spaces
+        root = Path(top)
+        words = shell_words(command)
+        named = [words[i + 1] for i, w in enumerate(words[:-1]) if w in ("--head", "-H")]
+        named += [w.split("=", 1)[1] for w in words if w.startswith("--head=")]
+        branch = named[0].split(":")[-1] if named else subprocess.run(
+            ["git", "-C", top, "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True).stdout.strip()
+        if named and ":" not in named[0]:  # the branch the PR opens from, which a worktree can hold
+            tip = subprocess.run(["git", "-C", top, "rev-parse", "-q", "--verify", f"refs/heads/{named[0]}"],
+                                 capture_output=True, text=True)
+            if tip.returncode == 0:
+                head = tip.stdout.strip()
+                trees = subprocess.run(["git", "-C", top, "worktree", "list", "--porcelain"],
+                                       capture_output=True, text=True).stdout
+                for block in trees.split("\n\n"):
+                    lines = block.splitlines()
+                    if f"branch refs/heads/{named[0]}" in lines and lines[0].startswith("worktree "):
+                        root = Path(lines[0][len("worktree "):])
+                        break
+        if not (root / ".majesty").is_dir():
+            return None
+        try:
+            if json.loads((root / ".majesty" / "team.json").read_text()).get("review") is False:
+                return None
+        except (OSError, ValueError, AttributeError):
+            pass
+        try:
+            review = json.loads((root / ".majesty" / "state" / "review.json").read_text())
+        except (OSError, ValueError):
+            review = {}
+        if isinstance(review, dict) and (review.get("head") == head or C.only_debt_since(root, review.get("head"), head)
+                                         or settled(root, review, head, branch)):
+            return None
+        return REVIEW_REASON
+    except (OSError, ValueError):
+        return None
+
+
+def rule_of(reason: str) -> str:
+    """The decree id of a refusal, from the template its text was made from."""
+    for rule, template in (("heraldry.attribution", REASON), ("heraldry.planning-id", ID_REASON),
+                           ("heraldry.commit-format", COMMIT_REASON), ("heraldry.draft", DRAFT_REASON),
+                           ("heraldry.default-branch", DEFAULT_REASON), ("heraldry.review", REVIEW_REASON)):
+        pattern = ".*?".join(re.escape(part) for part in re.split(r"\{\w+\}", template))
+        if re.fullmatch(pattern, reason, re.S):
+            return rule
+    return "heraldry"
+
+
+def cmd_hook(args) -> int:
+    raw = sys.stdin.read() if not sys.stdin.isatty() else ""
+    try:
+        payload = json.loads(raw) if raw.strip() else {}
+    except ValueError:
+        payload = {}
+    if R.second_hand_hook(args.agent, payload):
+        return 0
+    command = shell_command(args.agent, payload)
+    # cursor-agent sends an empty cwd when its shell keeps the directory from an earlier command. The hook then runs
+    # outside the project, where the task files that name its planning IDs cannot be read.
+    cwd = (payload.get("cwd") or (payload.get("workspace_roots") or [None])[0]
+           or (payload.get("workspacePaths") or [None])[0] or os.getcwd())
+    cwd = command_cwd(command, cwd)[0]
+    found = None
+    for what, text in texts_to_check(command, cwd):
+        lines = attribution_lines(text)
+        if lines and not R.attribution_allowed():
+            found = REASON.format(what=what, line=lines[0][:80])
+            break
+    found = found or planning_id_problem(command, cwd) or team_problem(command, cwd) or review_problem(command, cwd)
+    if found:
+        R.log_event(cwd, args.agent, "block", found[:120], rule=rule_of(found))
+    if args.agent == "antigravity":
+        # No decision when clean so the hook never auto-approves the command.
+        print(json.dumps({"decision": "deny", "reason": found} if found else {}))
+    elif args.agent == "cursor":
+        # No decision when clean: an explicit "allow" could auto-approve the command.
+        print(json.dumps({"permission": "deny", "user_message": found, "agent_message": found}
+                         if found else {}))
+    elif found and args.agent == "claude":
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                                                  "permissionDecision": "deny",
+                                                  "permissionDecisionReason": found}}))
+    elif found:
+        print(json.dumps({"decision": "block", "reason": found}))
+    return 0
+
+
+GIT_HOOK = """#!/bin/sh
+# Installed by majesty (heraldry): remove AI attribution from commit messages.
+if command -v heraldry >/dev/null 2>&1; then heraldry strip "$1"; fi
+"""
+
+
+def cmd_git_hook(args) -> int:
+    def git(*a):
+        p = subprocess.run(["git", *a], capture_output=True, text=True)
+        return p.stdout.strip() if p.returncode == 0 else None
+    if git("rev-parse", "--git-dir") is None:
+        print("heraldry: not a git repository")
+        return 1
+    if git("config", "core.hooksPath"):
+        print(f"heraldry: hooks live in {git('config', 'core.hooksPath')} (core.hooksPath). "
+              f"Add this line to its commit-msg hook: heraldry strip \"$1\"")
+        return 1
+    hook = Path(git("rev-parse", "--git-path", "hooks/commit-msg"))
+    if hook.exists() and HOOK_MARK not in hook.read_text(errors="replace") and not args.force:
+        print(f"heraldry: {hook} already exists. Add this line to it: heraldry strip \"$1\"")
+        return 1
+    hook.parent.mkdir(parents=True, exist_ok=True)
+    hook.write_text(GIT_HOOK)
+    hook.chmod(0o755)
+    print(f"heraldry: commit-msg hook installed ({hook})")
+    return 0
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="heraldry", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("strip")
+    p.add_argument("file")
+    p.set_defaults(fn=cmd_strip)
+    p = sub.add_parser("check")
+    p.add_argument("file", nargs="?")
+    p.set_defaults(fn=cmd_check)
+    p = sub.add_parser("hook")
+    p.add_argument("agent", choices=["claude", "codex", "cursor", "antigravity"])
+    p.add_argument("event", choices=["pre-tool"])
+    p.set_defaults(fn=cmd_hook)
+    p = sub.add_parser("git-hook")
+    p.add_argument("--force", action="store_true")
+    p.set_defaults(fn=cmd_git_hook)
+    args = ap.parse_args(argv)
+    return args.fn(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

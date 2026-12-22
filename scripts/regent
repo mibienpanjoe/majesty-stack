@@ -1,0 +1,1539 @@
+#!/usr/bin/env python3
+"""regent: keeps a task's state on disk, so short sessions lose nothing.
+
+A long session re-sends its whole context on every call (about 22k input
+tokens at the first Codex call, about 140k by the 50th). Short sessions are
+cheaper, as long as a new one starts informed. regent writes that handoff
+from facts and gives it to every new session in about 2 KB.
+
+  regent brief [--max-bytes N]     the start-of-session brief
+  regent note TEXT [--decision D ...] [--open Q ...]
+                                   add a line to the log at the end of a unit
+  regent archive                   move finished [x] items and finished task sections (heading marked done, or
+                                   every box checked) and whole finished milestones from tasks/todo.md to tasks/done.md
+  regent local FILE... [--undo]    keep untracked files out of git in this clone only (.git/info/exclude);
+                                   the brief names them for a week, and a tracked file is refused
+  regent check                     tasks checked while a dependency is open, and duplicate IDs (exit 1)
+  regent task ID                   one task's plan and todo sections, instead of the whole files. Without a
+                                   plan section, its section in a Markdown file its todo item or heading links to
+  regent ready                     tasks that can start now
+  regent queue [start|stop|status] turn batch task-queue mode on or off (stop hook advances through ready tasks)
+  regent block ID REASON           mark a task blocked, so it is never Now or ready; `unblock ID` removes it
+  regent done ID [--commit SHA] [--evidence TEXT]
+                                   check a task off with its commit; evidence goes to tasks/evidence/ID.md
+  regent prs                       phase and quest branches with their pull requests, from git and gh
+  regent status [--write]          a status block computed from the ledger; --write replaces the
+                                   <!-- regent:status --> block in tasks/todo.md
+  regent sweep [--days N] [--yes]  list (or delete with --yes) files in tasks/scratch/ older than N days
+  regent delta [--now]             what changed on GitHub for the user since this command last ran
+  regent hook <claude|codex|cursor|antigravity> <session-start|prompt|stop|session-end>
+                                   session-start injects the brief. prompt adds one line when GitHub
+                                   changed since the last message (at most every 5 minutes, read-only).
+                                   stop logs facts and the proposal the answer ends on, enforces `regent check`,
+                                   advances through ready tasks when `regent queue start` is active, and nudges
+                                   once when verified work edited in this turn is left uncommitted on your repo
+
+The brief is built around how the user works. It takes the task's title,
+the current item (the first open `- [ ]` item) with its phase, and the next
+two from tasks/todo.md. It adds
+the user's last requests from the previous session on this project,
+whichever agent it ran in and even if it died on a usage limit, and the
+user's open pull requests, drafts included. It also has the branch, recent
+commits, uncommitted files, the excalibur verdict and the latest notes. The log is
+.majesty/state/regent.jsonl (ignored by git). Hooks act in projects that
+have a .majesty/ folder or a tasks/todo.md.
+"""
+import argparse
+import datetime as dt
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import castle as C  # noqa: E402
+import realms as R  # noqa: E402
+import ledger as L  # noqa: E402
+import tidings as T  # noqa: E402
+import pledge as PL  # noqa: E402
+
+MAX_BYTES = 2048
+OPEN = re.compile(r"^\s*[-*] \[ \] (.+)$")
+DONE = re.compile(r"^(\s*)[-*] \[[xX]\] ")
+TODO_BUDGET = 16384  # forge's TODO_BUDGET, which tells the agent to run regent archive past it
+
+
+def excalibur():
+    path = Path(__file__).resolve().parent / "excalibur"
+    loader = importlib.machinery.SourceFileLoader("excalibur", str(path))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader("excalibur", loader))
+    loader.exec_module(module)
+    return module
+
+
+def atlas():
+    path = Path(__file__).resolve().parent / "atlas"
+    loader = importlib.machinery.SourceFileLoader("atlas", str(path))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader("atlas", loader))
+    loader.exec_module(module)
+    return module
+
+
+def chronicle():
+    path = Path(__file__).resolve().parent / "chronicle"
+    loader = importlib.machinery.SourceFileLoader("chronicle", str(path))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader("chronicle", loader))
+    loader.exec_module(module)
+    return module
+
+
+def warden():
+    path = Path(__file__).resolve().parent / "warden"
+    loader = importlib.machinery.SourceFileLoader("warden", str(path))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader("warden", loader))
+    loader.exec_module(module)
+    return module
+
+
+def now() -> str:
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def log_path(root: Path) -> Path:
+    return C.state_dir(root) / "regent.jsonl"
+
+
+def read_log(root: Path) -> list:
+    path = root / ".majesty" / "state" / "regent.jsonl"
+    if not path.is_file():
+        return []
+    out = []
+    for line in path.read_text().splitlines():
+        try:
+            out.append(json.loads(line))
+        except ValueError:
+            pass
+    return out
+
+
+def append_log(root: Path, entry: dict):
+    with open(log_path(root), "a") as f:
+        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+
+def todo(root: Path, waiting_steps=True):
+    """(title, [(phase, open item)]) from tasks/todo.md; the phase is the nearest heading above.
+    Without waiting_steps, the sub-steps of an open blocked item are left out, since they wait with it,
+    and each item comes as (phase, item, the open item it is a sub-step of or None)."""
+    f = root / "tasks" / "todo.md"
+    if not f.is_file():
+        return None, []
+    lines = f.read_text(errors="replace").splitlines()
+    title = next((l.lstrip("# ").strip() for l in lines if l.startswith("# ")), None)
+    items, phase, parents = [], None, []  # parents: (indent, open item text or None) above this line
+    for l in lines:
+        if re.match(r"^#{2,4} ", l):
+            phase = l.lstrip("# ").strip()
+        if not l.strip():
+            continue
+        indent = len(l) - len(l.lstrip())
+        parents = [(i, t) for i, t in parents if i < indent]
+        m = OPEN.match(l)
+        parents.append((indent, m.group(1).strip() if m else None))
+        if not m:
+            continue
+        above = [t for _, t in parents[:-1] if t]
+        if waiting_steps:
+            items.append((phase, m.group(1).strip()))
+        elif not any(L.BLOCKED.search(t) for t in above):
+            items.append((phase, m.group(1).strip(), above[0] if above else None))
+    return title, items
+
+
+def lorekeeper():
+    path = Path(__file__).resolve().parent / "lorekeeper"
+    loader = importlib.machinery.SourceFileLoader("lorekeeper", str(path))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader("lorekeeper", loader))
+    loader.exec_module(module)
+    return module
+
+
+def session_files(root: Path) -> list:
+    """(mtime, agent, file) for recent sessions of this project, in any agent."""
+    home = Path(os.environ.get("HOME", str(Path.home())))
+    slug = re.sub(r"[^A-Za-z0-9]", "-", str(root))
+    out = [(f.stat().st_mtime, "claude", f) for f in (home / ".claude" / "projects" / slug).glob("*.jsonl")]
+    cursor_slug = str(root).strip("/").replace("/", "-")
+    out += [(f.stat().st_mtime, "cursor", f)
+            for f in (home / ".cursor" / "projects" / cursor_slug / "agent-transcripts").glob("**/*.jsonl")]
+    days = [dt.date.today() - dt.timedelta(days=i) for i in range(14)]
+    for d in days:
+        for f in (home / ".codex" / "sessions" / f"{d:%Y/%m/%d}").glob("*.jsonl"):
+            try:
+                meta = json.loads(open(f, errors="ignore").readline()).get("payload") or {}
+            except ValueError:
+                continue
+            src = meta.get("source")
+            if meta.get("cwd") == str(root) and not isinstance(src, dict) and src != "exec":
+                out.append((f.stat().st_mtime, "codex", f))
+    return sorted(out, reverse=True)
+
+
+def user_requests(agent: str, f: Path, lk) -> list:
+    texts = []
+    for d in lk.lines_of(f):
+        if agent == "claude":
+            c = lk.typed(d)
+            if c is None or str(d.get("entrypoint", "")).startswith("sdk"):
+                continue
+        elif agent == "codex":
+            p = d.get("payload") or {}
+            if p.get("type") != "user_message":
+                continue
+            c = p.get("message")
+        else:
+            if d.get("role") != "user":
+                continue
+            c = (d.get("message") or {}).get("content")
+            if isinstance(c, list):
+                c = " ".join(x.get("text", "") for x in c if isinstance(x, dict))
+        t = lk.clean(c or "")
+        if lk.keep(t) and (not texts or texts[-1] != t):
+            texts.append(t)
+    return texts
+
+
+def last_session(root: Path, skip_id=None):
+    """(agent, date, last requests) of the most recent earlier session on this project."""
+    lk = lorekeeper()
+    for mtime, agent, f in session_files(root):
+        if skip_id and skip_id in f.name:
+            continue
+        if not skip_id and dt.datetime.now().timestamp() - mtime < 120:
+            continue  # being written right now: most likely the current session
+        texts = user_requests(agent, f, lk)
+        if texts:
+            return agent, dt.datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M"), texts[-3:]
+    return None
+
+
+GITHUB_QUERY = """query($mine:String!,$asked:String!,$reviewed:String!,$merged:String!,$assigned:String!,
+ $others:String!,$mentions:String!){
+ mine:search(query:$mine,type:ISSUE,first:5){nodes{...on PullRequest{number title isDraft reviewDecision
+  reviewThreads(first:100){nodes{isResolved}} commits(last:1){nodes{commit{statusCheckRollup{state contexts(first:10){nodes{... on CheckRun{conclusion annotations(first:2){nodes{message}}}}}}}}}}}}
+ asked:search(query:$asked,type:ISSUE,first:5){nodes{...on PullRequest{number title author{login}}}}
+ reviewed:search(query:$reviewed,type:ISSUE,first:5){nodes{...on PullRequest{number title
+  reviewThreads(first:100){nodes{isResolved}}}}}
+ merged:search(query:$merged,type:ISSUE,first:5){nodes{...on PullRequest{number title}}}
+ assigned:search(query:$assigned,type:ISSUE,first:5){nodes{...on Issue{number title} ...on PullRequest{number title}}}
+ others:search(query:$others,type:ISSUE,first:30){issueCount nodes{...on PullRequest{number title author{login}
+  mergeCommit{oid} files(first:100){nodes{path}}}}}
+ mentions:search(query:$mentions,type:ISSUE,first:5){nodes{...on Issue{number title author{login}}
+  ...on PullRequest{number title author{login}}}}}"""
+
+
+def github_state(root: Path, since: str, left=None):
+    """The user's pull requests on this repository, the ones waiting for their review, the ones they reviewed that
+    are still open, theirs merged since a date, what is assigned to them, what others merged since that date with
+    its files (since `left`, when the branch left its base, if given), and open items that mention them. One
+    read-only call. None when gh is unavailable."""
+    repo = C.gh_repo(root)
+    if not repo:
+        return None
+    me = f"repo:{repo} is:pr"
+    return C.gh_graphql(root, GITHUB_QUERY, timeout=6, mine=f"{me} is:open author:@me",
+                        asked=f"{me} is:open review-requested:@me", reviewed=f"{me} is:open reviewed-by:@me -author:@me",
+                        merged=f"{me} is:merged author:@me merged:>={since}",
+                        assigned=f"repo:{repo} is:open assignee:@me",
+                        others=f"{me} is:merged -author:@me merged:>={left or since} sort:updated-desc",
+                        mentions=f"repo:{repo} is:open mentions:@me -author:@me updated:>={since}")
+
+
+def uncommitted(root: Path) -> list:
+    """Paths from `git status --porcelain`. C.git strips the output, so the first line may have lost the space that
+    starts its status, and the path is what follows the status word."""
+    return [l.split(None, 1)[-1] for l in (C.git(root, "status", "--porcelain") or "").splitlines() if l.strip()]
+
+
+def branch_files(root: Path) -> tuple:
+    """(files this branch changed since it left its nearest base branch and uncommitted ones, when it left it as
+    UTC ISO or None). Reads only."""
+    branch = C.git(root, "rev-parse", "--abbrev-ref", "HEAD")
+    files = {f.split(" -> ")[-1] for f in uncommitted(root)}
+    best = None
+    for ref in (C.git(root, "rev-parse", "--abbrev-ref", "origin/HEAD"), "origin/develop", "origin/main",
+                "origin/master", "develop", "main", "master"):
+        if not ref or ref in (branch, f"origin/{branch}") or not C.git(root, "rev-parse", "-q", "--verify", ref):
+            continue
+        base = C.git(root, "merge-base", "HEAD", ref)
+        ahead = int(C.git(root, "rev-list", "--count", f"{base}..HEAD") or 0) if base else None
+        if ahead is not None and (best is None or ahead < best[0]):
+            best = (ahead, base)
+    left = None
+    if best:
+        files |= set((C.git(root, "diff", "--name-only", best[1], "HEAD") or "").splitlines())
+        when = C.git(root, "log", "-1", "--format=%ct", best[1])
+        left = dt.datetime.fromtimestamp(int(when), dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if when else None
+    return {f for f in files if f}, left
+
+
+def has_commit(root: Path, oid) -> bool:
+    return bool(oid) and subprocess.run(["git", "-C", str(root), "merge-base", "--is-ancestor", oid, "HEAD"],
+                                        capture_output=True).returncode == 0
+
+
+def github_line(state, since: str, budget: int = 600, files=frozenset(), has=lambda oid: False):
+    """The brief's GitHub line, or None when there is nothing to say. Whole parts are left off the end to fit.
+    `files` are the ones this branch changed, so a merge by someone else that touches them is named, unless
+    `has` says the branch already holds its merge commit."""
+    if not state:
+        return None
+    nodes = lambda key: [n for n in ((state.get(key) or {}).get("nodes") or []) if n.get("number")]
+    def open_threads(pr):
+        return [t for t in (pr.get("reviewThreads") or {}).get("nodes") or [] if not t.get("isResolved")]
+    def ci(pr):
+        commits = (pr.get("commits") or {}).get("nodes") or [{}]
+        return (((commits[-1] or {}).get("commit") or {}).get("statusCheckRollup") or {}).get("state")
+    def billing(pr):
+        rollup = (((((pr.get("commits") or {}).get("nodes") or [{}])[-1] or {}).get("commit") or {})
+                  .get("statusCheckRollup") or {})
+        runs = [c for c in (rollup.get("contexts") or {}).get("nodes") or []
+                if c.get("annotations") is not None and c.get("conclusion") in ("FAILURE", "CANCELLED", "STARTUP_FAILURE")]
+        return bool(runs) and all(R.ci_never_started(a.get("message") for a in c["annotations"].get("nodes") or [])
+                                  for c in runs)
+
+    def threads(pr):
+        n, total = len(open_threads(pr)), len((pr.get("reviewThreads") or {}).get("nodes") or [])
+        return f"{n} of {total} threads open" if n else (f"all {total} threads resolved" if total else "no threads")
+    out = []
+    asked = nodes("asked")
+    if asked:
+        out.append("Waiting for your review " + "; ".join(
+            f"#{p['number']} {short(p['title'], 50)} ({(p.get('author') or {}).get('login', '?')})" for p in asked) + ".")
+    shown = {p["number"] for p in asked}
+    mine = nodes("mine")
+    shown |= {p["number"] for p in mine}
+    assigned = [p for p in nodes("assigned") if p["number"] not in shown]
+    if assigned:
+        out.append("Assigned to you " + "; ".join(f"#{p['number']} {short(p['title'], 50)}" for p in assigned[:3]) +
+                   (f" ({len(assigned) - 3} more)" if len(assigned) > 3 else "") + ".")
+    shown |= {p["number"] for p in assigned}
+    touching = []
+    for p in nodes("others"):
+        hit = files & {f.get("path") for f in (p.get("files") or {}).get("nodes") or []}
+        if hit and not has((p.get("mergeCommit") or {}).get("oid")):
+            touching.append(f"#{p['number']} {short(p['title'], 50)} ({(p.get('author') or {}).get('login', '?')}, "
+                            f"{len(hit)} file{'s' if len(hit) > 1 else ''})")
+    seen_others, total = len(nodes("others")), (state.get("others") or {}).get("issueCount") or 0
+    cut = f" Only the latest {seen_others} of {total} merges by others were checked." if total > seen_others else ""
+    if touching:
+        out.append("Merged by others, not in this branch, touching files it changed " + "; ".join(touching) +
+                   ". Bring them in before going on." + cut)
+    elif cut and files:
+        out.append(cut.strip())
+    if mine:
+        def tag(p):
+            bits = ["draft"] if p.get("isDraft") else []
+            if p.get("reviewDecision") == "CHANGES_REQUESTED":
+                bits.append("changes requested")
+            elif p.get("reviewDecision") == "APPROVED":
+                bits.append("approved")
+            n = len(open_threads(p))
+            if n:
+                bits.append(f"{n} open threads")
+            if ci(p) in ("FAILURE", "ERROR"):
+                bits.append("CI never started, Actions billing" if billing(p) else "CI failed")
+            return f" ({', '.join(bits)})" if bits else ""
+        out.append("Your open PRs " + "; ".join(f"#{p['number']}{tag(p)} {short(p['title'], 60)}" for p in mine) + ".")
+    reviewed = [p for p in nodes("reviewed") if p["number"] not in shown]
+    if reviewed:
+        out.append("You reviewed " + "; ".join(
+            f"#{p['number']} {short(p['title'], 50)} ({threads(p)})" for p in reviewed) +
+            ". `squire threads N` shows which ones changed.")
+    shown |= {p["number"] for p in reviewed}
+    merged = nodes("merged")
+    if merged:
+        out.append(f"Merged since {since[:16].replace('T', ' ')} UTC " + "; ".join(f"#{p['number']} {short(p['title'], 50)}" for p in merged) + ".")
+    mentions = [p for p in nodes("mentions") if p["number"] not in shown]
+    if mentions:
+        out.append("Mentioning you " + "; ".join(
+            f"#{p['number']} {short(p['title'], 50)} ({(p.get('author') or {}).get('login', '?')})" for p in mentions) + ".")
+    while out and len("**GitHub.** " + " ".join(out)) > budget and len(out) > 1:
+        out.pop()
+    return short("**GitHub.** " + " ".join(out), budget) if out else None
+
+
+def short(text: str, n: int) -> str:
+    text = re.sub(r"\s+", " ", text).strip()
+    return text if len(text) <= n else text[: n - 3] + "..."
+
+
+def task_of(ledger: dict, phase, item) -> bool:
+    """Whether a todo item belongs to a ledger task, by its own ID or its heading's."""
+    m = L.ID_AT_START.match(item) or L.ID_AT_START.match(L.TASK_WORD.sub("", phase or ""))
+    return bool(m and m.group(1) in ledger)
+
+
+def current_items(root: Path, items: list) -> list:
+    """Open items in the order to work on them. With task IDs, a task is current only once its
+    dependencies are done. A blocked task is never current. Items come as (phase, item, parent item or None)."""
+    items = [(phase, item, parent) for phase, item, parent in items if not L.BLOCKED.search(item)]
+    plain = [(phase, item) for phase, item, _ in items]
+    ledger = L.load(root)
+    if not ledger:
+        return plain
+    ready = L.ready(ledger)
+    if not ready and L.blocked(ledger):  # the ID tasks left are blocked or wait on one; plain items still count
+        return [(phase, item) for phase, item, parent in items
+                if not task_of(ledger, phase, item) and not (parent and task_of(ledger, phase, parent))]
+    items = plain
+    if not ready:
+        return items
+    # a task that is its own heading (## T13 — Title) shows the heading once, without a phase prefix
+    return [(None, t.phase) if L.TASK_WORD.sub("", t.phase).startswith(t.id) else (t.phase, f"{t.id}: {t.title}") for t in ready]
+
+
+def known_debt(root: Path) -> dict:
+    """{check: known errors} from .majesty/baseline.json. Reads only."""
+    try:
+        baseline = json.loads((root / ".majesty" / "baseline.json").read_text())
+        return {name: sum(known.values()) for name, known in sorted(baseline.items())}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+WATCH_FRESH = 7 * 86400   # an older result says nothing about now
+WATCH_EVERY = 20 * 3600   # the stop hook asks for a new one about once a day
+
+
+def watch_age(lk):
+    """(seconds since lorekeeper watch last ran, its result). Reads only."""
+    try:
+        found = json.loads(lk.watch_path().read_text())
+        at = dt.datetime.strptime(found["at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
+        return (dt.datetime.now(dt.timezone.utc) - at).total_seconds(), found
+    except (OSError, ValueError, KeyError, TypeError):
+        return None, {}
+
+
+def lessons_line(root: Path) -> str:
+    """What crossed a threshold lately. Only in majesty's own repository, where a lever can be built."""
+    if not (root / "lore" / "rules.json").is_file():
+        return ""
+    lk = lorekeeper()
+    age, found = watch_age(lk)
+    return lk.watch_line(found) if age is not None and age < WATCH_FRESH else ""
+
+
+def refresh_watch():
+    """Start lorekeeper watch in the background when its result is a day old. The stop must not wait for it."""
+    age, _ = watch_age(lorekeeper())
+    if age is not None and age < WATCH_EVERY:
+        return
+    try:
+        subprocess.Popen([sys.executable, str(Path(__file__).resolve().parent / "lorekeeper"), "watch", "--quiet"],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+    except OSError:
+        pass
+
+
+PROPOSAL_DAYS = 3
+
+
+def last_proposal(log: list, skip_id=None):
+    """The proposal another session ended on, at most PROPOSAL_DAYS old, or None. A session whose last stop
+    proposed nothing has none."""
+    entries = [e for e in log if e.get("kind") == "proposal" and e.get("session") != skip_id]
+    if not entries or not entries[-1].get("text"):
+        return None
+    try:
+        at = dt.datetime.strptime(entries[-1]["at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
+    except (KeyError, ValueError):
+        return None
+    if (dt.datetime.now(dt.timezone.utc) - at).days >= PROPOSAL_DAYS:
+        return None
+    return entries[-1]["text"]
+
+
+def record_proposal(root: Path, log: list, sid: str, assistant: str):
+    """Keep what this session's last answer proposes, or that it proposes nothing, when that changed."""
+    text = PL.proposal(assistant)
+    mine = [e for e in log if e.get("kind") == "proposal" and e.get("session") == sid]
+    if (mine[-1].get("text") if mine else None) != text:
+        append_log(root, {"kind": "proposal", "at": now(), "session": sid, "text": text})
+
+
+def brief(root: Path, max_bytes: int = MAX_BYTES, skip_id=None, agent=None) -> str:
+    title, all_items = todo(root, waiting_steps=False)
+    items = current_items(root, all_items)
+    branch = C.git(root, "rev-parse", "--abbrev-ref", "HEAD") or "?"
+    commits = (C.git(root, "log", "-3", "--format=%h %s") or "").splitlines()
+    dirty = uncommitted(root)
+    state, _ = excalibur().status(root)
+    log = read_log(root)
+    prev = last_session(root, skip_id)
+    since = (dt.datetime.strptime(prev[1], "%Y-%m-%d %H:%M") if prev else dt.datetime.now() - dt.timedelta(days=7))
+    since = since.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    files, left = branch_files(root)
+    hub = github_line(github_state(root, since, left), since, files=files, has=lambda oid: has_commit(root, oid))
+    # (priority, line): lower numbers are kept first when the brief is over budget
+    parts = []
+    if title:
+        parts.append((0, f"**Task.** {short(title, 200)}"))
+    if items:
+        def label(phase, item, n):  # the phase first: many todos use headings for tasks and short items
+            return f"{short(phase, 70)}. {short(item, n)}" if phase else short(item, n)
+        parts.append((0, f"**Now.** {label(*items[0], 200)}"))
+        if len(items) > 1:
+            parts.append((3, "**Next.** " + " Then ".join(label(p, i, 90) for p, i in items[1:3]) +
+                          (f" ({len(items) - 3} more open)" if len(items) > 3 else "")))
+    ledger = L.load(root)
+    stuck = [f"{t.id} ({short(t.blocked, 80)})" for t in L.blocked(ledger)]
+    for phase, item, _ in all_items:  # a blocked item with no task ID
+        m = L.BLOCKED.search(item)
+        if m and not task_of(ledger, phase, item):
+            stuck.append(f"{short(L.BLOCKED.sub('', item), 50)} ({short(m.group(1) or 'blocked', 80)})")
+    if stuck:
+        parts.append((0 if not items else 2, "**Blocked.** " + "; ".join(stuck[:3])
+            + (f" ({len(stuck) - 3} more)" if len(stuck) > 3 else "")
+            + ". Start one only when the user asks. Once one can start, " + ("`regent unblock ID`." if L.blocked(ledger)
+               else "remove its (blocked: ...) mark in tasks/todo.md.")))
+    if not items and (title or stuck):
+        parts.append((0, "**Now.** Nothing can start. Every open task is blocked or waits on one that is." if stuck else "**Now.** Every item in tasks/todo.md is checked."))
+    if queue_active(root):
+        qready = [t.id for t in L.ready(ledger)]
+        qlist = ", ".join(qready[:6]) + (", ..." if len(qready) > 6 else "") if qready else "none"
+        parts.append((0, f"**Queue.** active ({len(qready)} ready: {qlist}). Run `regent queue stop` to pause."))
+    if prev:
+        last_agent, when, texts = prev
+        parts.append((1, f"**Last session.** {last_agent}, {when}. Your last requests were "
+                         + " ".join(f"\"{short(t, 160)}\"" for t in texts) + "."))
+    rules = chronicle().brief_line(root, agent)
+    if rules:
+        parts.append((1, rules))
+    offer = last_proposal(log, skip_id)
+    if offer:
+        parts.append((1, f"**Last proposal.** {offer} If this session starts that work, keep that scope or say what "
+                         f"changed and why."))
+    folder = root / ".majesty"
+    gate = (f"excalibur {state} (after edits, run `excalibur run` once and quote its last line). "
+            if folder.is_dir() and any(e.name != "state" for e in folder.iterdir()) else "")
+    parts.append((1, f"**Code.** {gate}" + (f"{len(dirty)} uncommitted file(s) ({', '.join(dirty[:4])}"
+                     f"{', ...' if len(dirty) > 4 else ''})." if dirty else "Nothing uncommitted.")))
+    overrides = overrides_line(root)
+    if overrides:
+        parts.append((2, overrides))
+    kept = kept_local(log)
+    if kept:
+        parts.append((2, "**Kept local.** " + "; ".join(kept) + ". To put one back in git, run "
+                         "`regent local --undo FILE`."))
+    debt = known_debt(root)
+    if debt:
+        parts.append((2, "**Known debt.** " + ", ".join(f"{name} ({count} lines)" for name, count in debt.items())
+                         + ". The gate blocks only new errors in these. When asked to clear it, `forge debt` shows how."))
+    if hub:
+        parts.append((2, hub))
+    for e in [e for e in log if e.get("kind") == "note"][-2:]:
+        parts.append((2, f"**Note, {e['at'][:10]}.** {short(e['text'], 180)}"))
+    maps = atlas().brief_line(root)
+    if maps:
+        parts.append((3, maps))
+    lessons = lessons_line(root)
+    if lessons:
+        parts.append((3, short(lessons, 420)))
+    opens = [q for e in log[-10:] for q in e.get("open", [])][-3:]
+    if opens:
+        parts.append((2, "**Open questions.** " + " ".join(f"({i + 1}) {short(q, 110)}" for i, q in enumerate(opens))))
+    if commits:
+        parts.append((4, "**Recent commits.** " + "; ".join(short(c, 70) for c in commits)))
+    head = f"# Regent brief. {root.name} on {branch}, {now()[:16].replace('T', ' ')} UTC\n\n"
+    tail = ("This session's task is the Now item. Finish it, prove it, check it off, then stop and report. "
+            "Next is for later sessions unless the user asks for more. "
+            "For the current task's details run `regent task <ID>` instead of reading tasks/plan.md or todo.md whole.\n") if items else (
+            "Read tasks/todo.md only for the item you work on, not whole.\n" if title else "")
+    while True:
+        text = head + "".join(line + "\n" for _, line in parts) + tail
+        if len(text.encode()) <= max_bytes or not parts:
+            return text
+        parts.remove(max(parts, key=lambda p: p[0]))  # drop the least important line
+
+
+def cmd_brief(args) -> int:
+    print(brief(C.worktree_root(), args.max_bytes), end="")
+    return 0
+
+
+def cmd_note(args) -> int:
+    root = C.worktree_root()
+    append_log(root, {"kind": "note", "at": now(), "text": args.text,
+                      "decisions": args.decision or [], "open": args.open or []})
+    print("regent: noted")
+    return 0
+
+
+OVERRIDE_DAYS = 7  # how far back the brief looks for overrides nobody proved wrong
+
+
+def overrides_line(root: Path) -> str:
+    """One line on this project's overrides of the last OVERRIDE_DAYS days that stood or are pending, so the user
+    sees each time a rule was set aside. Reads the gate log only."""
+    import time
+    import decree as D
+    try:
+        lines = R.gate_log().read_text(errors="ignore").splitlines()
+    except OSError:
+        return ""
+    since = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=OVERRIDE_DAYS)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    here = str(root)
+    events = []
+    for line in lines:
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if e.get("project") == here and e.get("ts", "") >= since:
+            events.append(e)
+    set_aside = [r for r in D.episodes(events, time.time()) if r["how"] in ("stood", "pending")]
+    if not set_aside:
+        return ""
+    shown = "; ".join(f"{r['rule']} ({short(r['detail'], 70)})" for r in set_aside[-3:])
+    return (f"**Overrides.** {len(set_aside)} this week, {shown}. If a rule was wrong, it needs narrowing "
+            f"(`hoard --rules`). If the override was, say so.")
+
+
+LOCAL_DAYS = 7  # how long the brief shows a file kept out of git
+
+
+def exclude_file(root: Path) -> Path:
+    """The clone's own ignore file. Worktrees share it with their main clone, and git never commits it."""
+    found = C.git(root, "rev-parse", "--git-path", "info/exclude")
+    path = Path(found) if found else root / ".git" / "info" / "exclude"
+    return path if path.is_absolute() else root / path
+
+
+def exclude_line(path: str) -> str:
+    """An anchored ignore line for exactly this path, its special characters escaped."""
+    folder = path.endswith("/")
+    escaped = re.sub(r"([\\*?\[\]!# ])", r"\\\1", path.rstrip("/"))
+    return f"/{escaped}" + ("/" if folder else "")
+
+
+def kept_local(log: list) -> list:
+    """"path (agent, date)" for files kept out of git in the last LOCAL_DAYS days and not undone since."""
+    cutoff = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=LOCAL_DAYS)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    kept = {}
+    for e in log:
+        if e.get("kind") == "local":
+            for path in e.get("files") or []:
+                kept[path] = (e.get("agent") or "?", str(e.get("at", ""))[:10], str(e.get("at", "")))
+        elif e.get("kind") == "local-undo":
+            for path in e.get("files") or []:
+                kept.pop(path, None)
+    return [f"{path} ({agent}, {day})" for path, (agent, day, at) in kept.items() if at >= cutoff][:6]
+
+
+def cmd_local(args) -> int:
+    """Keep files out of git in this clone only, or put them back with --undo. Tracked files are refused: git
+    already commits them, and only removing them from git, which the user decides, changes that."""
+    root = C.worktree_root()
+    paths = []
+    for name in args.files:
+        full = (Path.cwd() / name).resolve()
+        try:
+            rel = full.relative_to(root.resolve()).as_posix()
+        except ValueError:
+            print(f"regent: {name} is outside this repository")
+            return 2
+        if not rel or rel == ".":
+            print("regent: name a file or folder, not the whole repository")
+            return 2
+        if C.git(root, "ls-files", "--", rel):
+            print(f"regent: {rel} is tracked by git, so it cannot be kept local. Only the user decides to remove a "
+                  f"file from git (git rm --cached).")
+            return 1
+        paths.append(rel + "/" if full.is_dir() else rel)
+    f = exclude_file(root)
+    lines = f.read_text().splitlines() if f.is_file() else []
+    wanted = [exclude_line(p) for p in paths]
+    if args.undo:
+        left = [line for line in lines if line not in wanted]
+        f.write_text("".join(line + "\n" for line in left))
+        append_log(root, {"kind": "local-undo", "at": now(), "files": paths, "agent": excalibur().caller()})
+        print(f"regent: {', '.join(paths)} back in git's view")
+        return 0
+    added = [line for line in wanted if line not in lines]
+    if added:
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text("".join(line + "\n" for line in lines + added))
+    append_log(root, {"kind": "local", "at": now(), "files": paths, "agent": excalibur().caller()})
+    print(f"regent: {', '.join(paths)} kept out of git in this clone (.git/info/exclude). The next brief names it "
+          f"for the user.")
+    return 0
+
+
+# A heading that ends on a mark saying its work is finished: "### Task 3: Title — done (feat/m0)", "## Login (fait)",
+# "### T4 Title ✅", and not "### Task 5: Done button on the card"
+DONE_HEADING = re.compile(r"(?:\s[—–-]\s*|\s\()(?:done|fait|termin[ée]e?|completed?|merged|livr[ée]e?)\)?"
+                          # after the mark, only a branch, PR, commit or date: "done (XLSX still to do)" is open
+                          r"(?:\s*\((?:[\w.-]+/[\w./-]+|(?:PR\s*)?#\d+|(?:commit\s+)?[0-9a-f]{7,40}|\d{4}-\d{2}-\d{2})"
+                          r"(?:[,;]\s*(?:[\w.-]+/[\w./-]+|(?:PR\s*)?#\d+|(?:commit\s+)?[0-9a-f]{7,40}|\d{4}-\d{2}-\d{2}))*\))?\s*$"
+                          r"|\s[✅✔]\s*$", re.I)
+# "### Task 3: ..." or "### T3 — Title" (or "### T4 Écran", "### T4 (API) login"), and not "### M6b review", a note
+# that only starts with a milestone's name
+TASK_HEADING = re.compile(rf"^(?:(?:Task|T[âa]che)\s+(?:\d|[A-Z]{{1,4}}\d)|\**{L.ID}\**(?:\s*[:.—–(-]|\s+[A-ZÀ-ÖØ-Þ]|\s*$))")
+# a box on its own, not items[x] or a link's [x](url); code is taken out before looking
+OPEN_BOX = re.compile(r"(?<![\w\]])\[ \](?!\()")
+SHUT_BOX = re.compile(r"(?<![\w\]])\[[xX]\](?!\()")
+# a milestone's closing subsection, which goes with it: "### Checkpoint M0", "### Point de contrôle"
+CLOSING = re.compile(r"^(?:Checkpoint|Point de contr[ôo]le|Exit criteria|Crit[èe]res de sortie)\b", re.I)
+
+
+def fenced(lines: list) -> set:
+    """Line numbers inside ``` or ~~~ fences (of any length), where a # line is code and not a heading."""
+    out, fence = set(), None
+    for i, l in enumerate(lines):
+        f = re.match(r"\s*(`{3,}(?!.*`)|~{3,})", l)  # "```npm test``` passes" is inline code, not a fence
+        if f and fence is None:
+            fence = f.group(1)
+        elif fence and re.fullmatch(rf"\s*{re.escape(fence[0])}{{{len(fence)},}}\s*", l):
+            fence = None
+        elif fence:
+            out.add(i)
+    return out
+
+
+def open_fence(lines: list) -> bool:
+    fence = None
+    for l in lines:
+        f = re.match(r"\s*(`{3,}(?!.*`)|~{3,})", l)
+        if f and fence is None:
+            fence = f.group(1)
+        elif fence and re.fullmatch(rf"\s*{re.escape(fence[0])}{{{len(fence)},}}\s*", l):
+            fence = None
+    return fence is not None
+
+
+MILESTONE_NAME = re.compile(r"^\**(?:M|Jalon\s*|Milestone\s*|Phase\s*)\d", re.I)
+
+
+def task_level(text: str, level: int) -> bool:
+    """A heading deep enough to be a task, or a level-2 one that says so (## Task 8, ## T08 — Export), and never a
+    title (# MVP1 Tasks) or a list (## Q4 Backlog)."""
+    return level > 2 or (level == 2 and bool(re.match(rf"(?:Task|T[âa]che)\s|\**{L.ID}\**\s*[:.—–-]", text)))
+
+
+def ticked_items(lines: list) -> set:
+    """Line numbers of the checked items archive moves on their own. None in code or past an open fence. A ticked
+    step without an ID of its own stays with its task, which leaves whole once finished_sections finds it finished;
+    an item that names its own task (- [x] T3 Form) is a finished task and moves."""
+    if open_fence(lines):
+        return set()
+    inside, held = fenced(lines), set()
+    heads = [(n, len(m.group(1)), m.group(2).strip()) for n, l in enumerate(lines)
+             if n not in inside and (m := re.match(r"^(#{1,6})\s+(.*)$", l))]
+    for k, (n, level, text) in enumerate(heads):
+        end = next((j for j, lv, _ in heads[k + 1:] if lv <= level), len(lines))
+        body = [re.sub(r"`[^`]*`", "", l) for j, l in enumerate(lines[n + 1:end], n + 1) if j not in inside]
+        milestone = any(TASK_HEADING.match(t) for j, _, t in heads[k + 1:] if j < end)
+        # a task's steps wait for it to leave whole; a title (# MVP1 Tasks) or a list (## Q4 Backlog) holds nothing
+        if task_level(text, level) and TASK_HEADING.match(text) and not milestone:
+            held.update(range(n + 1, end))
+    return {n for n, l in enumerate(lines) if (m := DONE.match(l)) and n not in inside
+            and not (n in held and not own_task(l[m.end():]))}
+
+
+def own_task(text: str) -> bool:
+    """An item that names its own task (T3 Form), not a step that starts with a technical name (S3 bucket)."""
+    m = L.ID_AT_START.match(text.strip())
+    return bool(m) and (m.group(1) not in L.NOT_PLANNING or m.group(2)[:1].isupper())  # S3 Session, not S3 bucket
+
+
+def archivable(lines: list) -> bool:
+    """Whether regent archive would move anything: what forge's budget asks for."""
+    return bool(finished_sections(lines)) or bool(ticked_items(lines))
+
+
+def over_budget(f: Path) -> str:
+    """What still keeps todo.md over the budget, or an empty string."""
+    size = f.stat().st_size
+    if size <= TODO_BUDGET:
+        return ""
+    lines = f.read_text().splitlines()
+    inside = fenced(lines)
+    heads = [(n, m.group(2).strip()) for n, l in enumerate(lines)
+             if n not in inside and (m := L.HEADING.match(l)) and len(m.group(1)) == 2]
+    ends = [n for n, _ in heads[1:]] + [len(lines)]
+    big = sorted(((len("\n".join(lines[n:e]).encode()), t) for (n, t), e in zip(heads, ends)), reverse=True)[:3]
+    if open_fence(lines):
+        return (f"regent: todo.md is still {round(size / 1024)} KB, over {TODO_BUDGET // 1024} KB. A code fence (```) "
+                f"is left open, so no section after it can be read or archived. Close it and run regent archive again.")
+    where = (" Its largest sections are " + ", ".join(f"{t} ({max(1, n // 1024)} KB)" for n, t in big) + ".") if big else ""
+    return (f"regent: todo.md is still {round(size / 1024)} KB, over {TODO_BUDGET // 1024} KB, all of it open work, which "
+            f"the budget allows, or tasks archive cannot tell are finished.{where} A finished task leaves at the next archive once its heading ends on a done mark "
+            f"(— done).")
+
+
+def only_ticked(lines: list) -> bool:
+    """Nothing but checked items, their indented details and blank lines."""
+    item = False
+    for l in lines:
+        if L.ITEM.match(l):
+            item = bool(SHUT_BOX.search(l[:l.index("]") + 1]))
+            if not item:
+                return False
+        elif l.strip() and not (item and l.startswith((" ", "\t"))):
+            return False
+    return True
+
+
+def loose_bullets(lines: list) -> bool:
+    """A plain bullet that is neither a detail indented under a checkbox item nor a value under a **Label:** line.
+    A label holds the bullets that follow it, across blank lines before the first and until a blank line after."""
+    item_indent, label = None, None  # label: None, "waiting" for its first bullet, or "listing"
+    for l in lines:
+        indent = len(l) - len(l.lstrip())
+        if L.ITEM.match(l):
+            item_indent, label = indent, None
+        elif re.match(r"\s*(?:[-*+]|\d+[.)]) ", l):
+            if not label and (item_indent is None or indent <= item_indent):
+                return True
+            label = label and "listing"
+        elif not l.strip():
+            label = "waiting" if label == "waiting" else None
+        else:
+            label = "waiting" if re.match(r"\s*\*\*[^*]+\*\*\s*:?\s*$|\s*\*\*[^*]+:\*\*\s*$", l) else None
+            item_indent = None if indent == 0 else item_indent
+    return False
+
+
+def footer(lines: list, j: int) -> bool:
+    """Whether line j starts text that belongs to no section: regent's status block, or standing text after a rule."""
+    if lines[j].lstrip().startswith("<!-- regent:status"):
+        return True
+    if lines[j].strip() != "---":
+        return False
+    rest = [l for l in lines[j + 1:] if l.strip()]
+    rest = rest[:next((n for n, l in enumerate(rest) if re.match(r"^#{1,6}\s", l)), len(rest))]
+    return bool(rest) and not any(L.ITEM.match(l) for l in rest)  # steps after a rule are still the task's
+
+
+def finished_sections(lines: list) -> list:
+    """(start, end, parent heading) of the largest heading sections whose work is finished, in file order.
+
+    A section with an unchecked box anywhere in it stays. Otherwise a section whose heading ends on a done mark is
+    finished, a task section ("### Task 3: ..." or "### T3 ...") when it has a checked box, and a milestone (a section
+    above tasks) when every subsection is finished or is its checkpoint. A note is finished when it has a checked box
+    and no plain bullet that may be work nobody ticked. Boxes in code do not count."""
+    inside = fenced(lines)
+    if open_fence(lines):
+        return []  # a fence left open: nothing after it can be read, so nothing moves
+    heads = [(i, re.match(r"^(#{1,6})\s+(.*)$", l)) for i, l in enumerate(lines) if i not in inside]
+    heads = [(i, len(m.group(1)), m.group(2).strip()) for i, m in heads if m]  # a # title ends every section too
+    spans = []
+    for k, (i, level, text) in enumerate(heads):
+        end = next((j for j, lv, _ in heads[k + 1:] if lv <= level), len(lines))
+        end = next((j for j in range(i + 1, end) if j not in inside and footer(lines, j)
+                    and not any(hj > j for hj, _, _ in heads[k + 1:] if hj < end)), end)  # a rule before its subsections is no end
+        spans.append((i, end, level, text))
+
+    def text_of(k, stop=None):  # the heading and the lines under it up to stop, code taken out
+        i, end, _, text = spans[k]
+        return [text] + [re.sub(r"`[^`]*`", "", l) for n, l in enumerate(lines[i + 1:stop or end], i + 1)
+                         if n not in inside]
+
+    def verdict(k):
+        i, end, level, text = spans[k]
+        whole = text_of(k)
+        if any(OPEN_BOX.search(l) for l in whole):
+            return False
+        if DONE_HEADING.search(text):
+            return True
+        below = [c for c in range(k + 1, len(spans)) if spans[c][0] < end]
+        kids = [c for c in below if not any(spans[d][0] < spans[c][0] < spans[d][1] for d in below if d != c)]
+        # a milestone is a section above tasks, even one named like a task (## M0 — Foundation)
+        milestone = any(TASK_HEADING.match(spans[c][3]) for c in below)
+        # a plain bullet may be work nobody ticked, unless it describes a task that has no checkbox items (## M2 is no
+        # task when it lists "- [x] CSV" and "- XLSX export")
+        own = text_of(k, spans[kids[0]][0] if kids else None)[1:]
+        # only at task level: "## M5 — Export" is a milestone even once its tasks have left
+        # (a level-2 heading is a task when it holds its own checkbox steps, as in "## T08 — Export" over "- [x] Complete")
+        task = TASK_HEADING.match(text) and not milestone and task_level(text, level)
+        # a description's bullets, only under a real task: "## M7 — Rows" over bullets is a milestone whose tasks left
+        described = (task and (re.match(r"(?:Task|T[âa]che)\s", text) or level > 2 and not MILESTONE_NAME.match(text))
+                     and not any(L.ITEM.match(l) for l in own))
+        if not described and loose_bullets(own):
+            return False
+        if not all(verdict(c) or (CLOSING.match(spans[c][3]) and not TASK_HEADING.match(spans[c][3])) for c in kids):
+            return False
+        if not milestone and not task and not only_ticked(own):
+            return False  # a note's prose may be a standing rule, so only a list of ticked items goes
+        return milestone or any(SHUT_BOX.search(l) for l in whole)
+
+    out, skip_to, parents = [], -1, []
+    for k, (i, end, level, text) in enumerate(spans):
+        parents = [p for p in parents if p[0] < level] + [(level, text)]
+        if i < skip_to or level < 2:
+            continue
+        if verdict(k):
+            parent = next((t for lv, t in reversed(parents[:-1]) if lv >= 2), "")
+            out.append((i, end, parent))
+            skip_to = end
+    return out
+
+
+def join_cut(left: list, right: list) -> list:
+    """Left and right around a removed section, without a doubled rule or a run of blank lines."""
+    while len(left) > 1 and not left[-1].strip() and not left[-2].strip():
+        left.pop()
+    k = next((n for n, l in enumerate(right) if l.strip()), len(right))
+    last = next((l for l in reversed(left) if l.strip()), "")
+    if k < len(right) and right[k].strip() == "---" and last.strip() == "---":
+        right = right[k + 1:]
+    if left and not left[-1].strip():
+        right = right[next((n for n, l in enumerate(right) if l.strip()), len(right)):]
+    return left + right
+
+
+def cmd_archive(args) -> int:
+    root = C.worktree_root()
+    f = root / "tasks" / "todo.md"
+    if not f.is_file():
+        print("regent: no tasks/todo.md")
+        return 1
+    lines = f.read_text().splitlines()
+    sections, kept, at = [], [], 0
+    heads = {n for n, l in enumerate(lines) if L.HEADING.match(l)} - fenced(lines)
+    for start, end, parent in finished_sections(lines):
+        while end > start + 1 and lines[end - 1].strip() in ("", "---"):  # a rule after it stays, between what is left
+            end -= 1
+        kept = join_cut(join_cut(kept, lines[at:start]), [])
+        level = len(L.HEADING.match(lines[start]).group(1))
+        block = [re.sub(r"^#+", lambda h: "#" * min(6, len(h.group(0)) + 3 - level), l) if n in heads else l
+                 for n, l in enumerate(lines[start:end], start)]
+        while block and (not block[-1].strip() or block[-1].strip() == "---"):
+            block.pop()
+        block[0] += f" ({parent})" if parent else ""
+        sections.append(block)
+        at = end
+    lines = join_cut(kept, lines[at:]) if sections else lines
+    kept, moved, section, i = [], [], None, 0
+    ticked = ticked_items(lines)
+    while i < len(lines):
+        line = lines[i]
+        if line.startswith("#"):
+            section = line.lstrip("# ").strip()
+        m = DONE.match(line) if i in ticked else None
+        if m:
+            indent = len(m.group(1))
+            block = [line]
+            i += 1
+            while i < len(lines) and lines[i].strip() and (len(lines[i]) - len(lines[i].lstrip())) > indent:
+                block.append(lines[i])
+                i += 1
+            moved.append((section, block))
+            continue
+        kept.append(line)
+        i += 1
+    if not moved and not sections:
+        print("regent: nothing finished to archive")
+        if over_budget(f):
+            print(over_budget(f))
+        return 0
+    done = root / "tasks" / "done.md"
+    head = "" if done.exists() else "# Done\n\nFinished items moved out of todo.md by regent archive.\n"
+    body = [f"\n## Archived {now()[:10]}\n"]
+    for sec, block in moved:
+        body.append(f"{block[0]}" + (f" ({sec})" if sec else ""))
+        body.extend(block[1:])
+    for block in sections:
+        body.extend(["", *block])
+    with open(done, "a") as out:
+        out.write(head + "\n".join(body) + "\n")
+    before = f.stat().st_size
+    f.write_text("\n".join(kept) + "\n")
+    what = [f"{len(sections)} finished section(s)"] * bool(sections) + [f"{len(moved)} finished item(s)"] * bool(moved)
+    print(f"regent: moved {' and '.join(what)} to tasks/done.md, todo.md {before:,} -> {f.stat().st_size:,} bytes")
+    if over_budget(f):
+        print(over_budget(f))
+    return 0
+
+
+def cmd_check(args) -> int:
+    root = C.worktree_root()
+    ledger = L.load(root)
+    if not ledger:
+        print("regent: no task IDs in tasks/todo.md, nothing to check")
+        return 0
+    problems = L.problems(ledger)
+    for p in problems:
+        print(f"  {p}")
+    print(f"regent: {len(problems)} problem(s) in {len(ledger)} tasks" if problems else f"regent: ok ({len(ledger)} tasks)")
+    return 1 if problems else 0
+
+
+CHALLENGE = ("Before the first edit, if this decides by rules over text, moves matching or stored data, or adds a new "
+             "structure, write a 200 word brief (goal, how the result is decided and where, real cases checked, one "
+             "approach turned down) and run `squire challenge BRIEF`. Skip it for a small fix.")
+
+
+def cmd_task(args) -> int:
+    root = C.worktree_root()
+    t = L.load(root).get(args.id)
+    if not t:
+        print(f"regent: no task {args.id} in tasks/todo.md")
+        return 1
+    state = "done" if t.done else "open"
+    deps = ", ".join(f"{d} ({'done' if L.load(root).get(d) and L.load(root)[d].done else 'open'})" for d in t.deps)
+    print(f"# {t.id}. {t.title} ({state}, todo.md line {t.todo_line})")
+    if deps:
+        print(f"Depends on {deps}.")
+    if t.blocked:
+        print(f"Blocked: {t.blocked}. `regent unblock {t.id}` once it can start.")
+    if t.plan_section:
+        print("\n## From plan.md\n\n" + t.plan_section.strip())
+    else:
+        linked = L.linked_section(root, t)
+        if linked:
+            print(f"\n## From {linked[0]}\n\n" + linked[1].strip())
+    if t.todo_section:
+        print("\n## From todo.md\n\n" + t.todo_section.strip())
+    ev = root / "tasks" / "evidence" / f"{t.id}.md"
+    if ev.is_file():
+        print("\n## Evidence\n\n" + ev.read_text().strip())
+    if not t.done:
+        print("\n" + CHALLENGE)
+    return 0
+
+
+def cmd_ready(args) -> int:
+    ready = L.ready(L.load(C.worktree_root()))
+    if not ready:
+        print("regent: nothing ready")
+        return 0
+    for t in ready:
+        files = f" [{', '.join(t.files[:3])}{', ...' if len(t.files) > 3 else ''}]" if t.files else ""
+        print(f"{t.id}  {short(t.title, 70)}{files}")
+    print(f"regent: {len(ready)} ready")
+    return 0
+
+
+def mark_done(root: Path, tid: str, commit=None, evidence=None, force=False) -> str:
+    ledger = L.load(root)
+    t = ledger.get(tid)
+    if not t:
+        raise SystemExit(f"regent: no task {tid} in tasks/todo.md")
+    open_deps = [d for d in t.deps if d in ledger and not ledger[d].done]
+    if open_deps and not force:
+        raise SystemExit(f"regent: {tid} depends on {', '.join(open_deps)}, still open. Use --force to check it anyway.")
+    f = root / "tasks" / "todo.md"
+    lines = f.read_text().splitlines()
+    for n in t.item_lines:
+        line = lines[n - 1]
+        line = L.BLOCKED.sub("", re.sub(r"\[ \]", "[x]", line, count=1)).rstrip()
+        if commit and commit not in line:
+            line = line.rstrip() + f" (commit {commit})"
+        lines[n - 1] = line
+    f.write_text("\n".join(lines) + "\n")
+    if evidence:
+        ev = root / "tasks" / "evidence" / f"{tid}.md"
+        ev.parent.mkdir(parents=True, exist_ok=True)
+        with open(ev, "a") as out:
+            out.write(f"## {now()[:10]}" + (f", commit {commit}" if commit else "") + "\n\n" + evidence.strip() + "\n\n")
+    return f"regent: {tid} checked off" + (f" with commit {commit}" if commit else "") + (", evidence in tasks/evidence/" + tid + ".md" if evidence else "")
+
+
+def set_blocked(root: Path, tid: str, reason=None) -> str:
+    """Mark each open todo line of the task blocked with the reason, or remove the mark when reason is None."""
+    t = L.load(root).get(tid)
+    if not t:
+        raise SystemExit(f"regent: no task {tid} in tasks/todo.md")
+    if t.done:
+        raise SystemExit(f"regent: {tid} is done, so it cannot be blocked")
+    if not t.item_lines:
+        raise SystemExit(f"regent: {tid} has no checkbox line in tasks/todo.md to mark")
+    f = root / "tasks" / "todo.md"
+    lines = f.read_text().splitlines()
+    for n in t.item_lines:
+        line = L.BLOCKED.sub("", lines[n - 1]).rstrip()
+        if reason is not None and not re.match(r"^\s*[-*] \[[xX]\]", line):
+            line += f" (blocked: {' '.join(reason.split()).replace(')', ']').replace('(', '[')})"
+        lines[n - 1] = line
+    f.write_text("\n".join(lines) + "\n")
+    if reason is None:
+        return f"regent: {tid} unblocked" if t.blocked else f"regent: {tid} was not blocked"
+    return f"regent: {tid} blocked, the brief leaves it out of Now until `regent unblock {tid}`"
+
+
+def cmd_block(args) -> int:
+    print(set_blocked(C.worktree_root(), args.id, args.reason))
+    return 0
+
+
+def cmd_unblock(args) -> int:
+    print(set_blocked(C.worktree_root(), args.id))
+    return 0
+
+
+def cmd_done(args) -> int:
+    root = C.worktree_root()
+    print(mark_done(root, args.id, args.commit, args.evidence, args.force))
+    return 0
+
+
+def cmd_prs(args) -> int:
+    import subprocess
+    root = C.worktree_root()
+    prs = []
+    if not os.environ.get("MAJESTY_OFFLINE"):
+        try:
+            p = subprocess.run(["gh", "pr", "list", "--state", "all", "--limit", "40", "--json",
+                                "number,title,state,isDraft,headRefName,mergeCommit"],
+                               cwd=root, capture_output=True, text=True, timeout=8)
+            prs = json.loads(p.stdout) if p.returncode == 0 and p.stdout.strip() else []
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            prs = []
+    by_branch = {p["headRefName"]: p for p in prs}
+    branches = sorted(set((C.git(root, "branch", "--format=%(refname:short)") or "").split()) |
+                      {b.split("/", 1)[1] for b in (C.git(root, "branch", "-r", "--format=%(refname:short)") or "").split()
+                       if "/" in b and not b.endswith("/HEAD")})
+    rows = [b for b in branches if b in by_branch or re.match(r"(phase|quest|feat|fix)/", b)]
+    if not rows and not prs:
+        print("regent: no phase or quest branches and no pull requests found")
+        return 0
+    print(f"{'branch':40} {'PR':>5}  {'state':8} merge")
+    for b in rows:
+        pr = by_branch.get(b)
+        if pr:
+            state = "draft" if pr.get("isDraft") else pr["state"].lower()
+            merge = ((pr.get("mergeCommit") or {}).get("oid") or "")[:7]
+            print(f"{b[:40]:40} {'#' + str(pr['number']):>5}  {state:8} {merge}")
+        else:
+            print(f"{b[:40]:40} {'':>5}  {'no PR':8}")
+    return 0
+
+
+def status_block(root: Path) -> str:
+    ledger = L.load(root)
+    lines = ["<!-- regent:status -->"]
+    if ledger:
+        done = sum(t.done for t in ledger.values() if t.has_item)
+        total = sum(t.has_item for t in ledger.values())
+        phases = {}
+        for t in sorted(ledger.values(), key=lambda t: t.todo_line):
+            if t.has_item:
+                d, n = phases.get(t.phase, (0, 0))
+                phases[t.phase] = (d + t.done, n + 1)
+        current = [p for p, (d, n) in phases.items() if d < n]
+        ready = L.ready(ledger)
+        lines.append(f"**Status.** {done}/{total} tasks done, computed by regent on {now()[:10]}. "
+                     + (f"Open phases are {'; '.join(f'{short(p, 50)} ({d}/{n})' for p, (d, n) in phases.items() if d < n)}. " if current else "Every phase is done. ")
+                     + (f"Ready now are {', '.join(t.id for t in ready[:6])}." if ready else ""))
+        probs = L.problems(ledger)
+        if probs:
+            lines.append(f"**Problems.** {len(probs)}. Run `regent check`.")
+    else:
+        _, items = todo(root)
+        lines.append(f"**Status.** {len(items)} open item(s), computed by regent on {now()[:10]}.")
+    lines.append("<!-- /regent:status -->")
+    return "\n".join(lines)
+
+
+def cmd_status(args) -> int:
+    root = C.worktree_root()
+    block = status_block(root)
+    if not args.write:
+        print(block)
+        return 0
+    f = root / "tasks" / "todo.md"
+    text = f.read_text()
+    if "<!-- regent:status -->" not in text:
+        print("regent: add a line <!-- regent:status --><!-- /regent:status --> where the status should go, then rerun")
+        return 1
+    text = re.sub(r"<!-- regent:status -->.*?<!-- /regent:status -->", lambda m: block, text, flags=re.S)
+    f.write_text(text)
+    print("regent: status block updated in tasks/todo.md")
+    return 0
+
+
+def cmd_sweep(args) -> int:
+    root = C.worktree_root()
+    scratch = root / "tasks" / "scratch"
+    if not scratch.is_dir():
+        print("regent: no tasks/scratch/. Put disposable probes and captures there, and proof in tasks/evidence/<ID>/.")
+        return 0
+    cutoff = dt.datetime.now().timestamp() - args.days * 86400
+    old = [f for f in scratch.rglob("*") if f.is_file() and f.stat().st_mtime < cutoff]
+    size = sum(f.stat().st_size for f in old)
+    for f in old[:20]:
+        print(f"  {f.relative_to(root)}")
+    if len(old) > 20:
+        print(f"  ... {len(old) - 20} more")
+    if not args.yes:
+        print(f"regent: {len(old)} file(s), {size / 1048576:.1f} MB older than {args.days} days. Rerun with --yes to delete them.")
+        return 0
+    for f in old:
+        f.unlink()
+    print(f"regent: deleted {len(old)} file(s), {size / 1048576:.1f} MB")
+    return 0
+
+
+STUCK = 3          # a task the agent was sent to this many times and still did not finish is left to the user
+LEDGER_BLOCKS = 2  # times a session is sent back for `regent check` errors before stopping
+
+
+def queue_file(root: Path) -> Path:
+    return root / ".majesty" / "state" / "queue.json"
+
+
+def queue_active(root: Path) -> bool:
+    try:
+        return bool(json.loads(queue_file(root).read_text()).get("active"))
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def cmd_queue(args) -> int:
+    root = C.worktree_root()
+    qf = queue_file(root)
+    action = args.action or "status"
+    if action == "start":
+        qf.parent.mkdir(parents=True, exist_ok=True)
+        if not (qf.parent / ".gitignore").exists():
+            (qf.parent / ".gitignore").write_text("*\n")
+        qf.write_text(json.dumps({"active": True, "started": now()}) + "\n")
+        ready = [t.id for t in L.ready(L.load(root))]
+        detail = f"{len(ready)} ready: {', '.join(ready[:6])}" if ready else "no tasks ready"
+        print(f"regent: queue active ({detail})")
+        return 0
+    if action == "stop":
+        qf.unlink(missing_ok=True)
+        print("regent: queue stopped")
+        return 0
+    ready = [t.id for t in L.ready(L.load(root))]
+    state = "active" if queue_active(root) else "off"
+    detail = f"{len(ready)} ready: {', '.join(ready[:6])}" if ready else "no tasks ready"
+    print(f"regent: queue {state} ({detail})")
+    return 0
+
+
+def turns(transcript: Path) -> tuple:
+    """(every user message in order, the last assistant text after the last of them)."""
+    users, assistant = [], ""
+    lk = lorekeeper()
+    for d in lk.lines_of(transcript):
+        p = d.get("payload") or {}
+        kind = d.get("type") or d.get("role")  # Cursor rows carry a role and no type
+        c = lk.typed(d) if kind in ("user", "attachment") else None
+        if c is not None:
+            t = lk.clean(c)
+            if lk.keep(t):
+                users.append(t)
+                assistant = ""
+        elif kind == "assistant":
+            texts = [x.get("text", "") for x in (d.get("message") or {}).get("content") or []
+                     if isinstance(x, dict) and x.get("type") == "text"]
+            if texts:
+                assistant = " ".join(texts)
+        elif p.get("type") == "user_message":
+            t = lk.clean(p.get("message") or "")
+            if lk.keep(t):
+                users.append(t)
+                assistant = ""
+        elif p.get("type") == "agent_message":
+            assistant = p.get("message") or assistant
+    return users, assistant
+
+
+def cursor_transcript(root: Path, payload: dict):
+    """Cursor's stop payload names the conversation, and its transcript is on disk under that id."""
+    sid = str(payload.get("conversation_id") or payload.get("session_id") or "")
+    home = Path(os.environ.get("HOME", str(Path.home())))
+    folder = home / ".cursor" / "projects" / str(root).strip("/").replace("/", "-") / "agent-transcripts"
+    found = sorted(folder.glob(f"**/{sid}.jsonl")) if sid and re.fullmatch(r"[\w-]+", sid) else []
+    return str(found[0]) if found else None
+
+
+# The user holding the work back from git. "do not commit", "don't push yet", "ne commit pas", "local only".
+HOLD = re.compile(r"\b(don['\u2019]?t|do not|never|no|without) (commit|push|pr\b|open (a|the) pr)"
+                  r"|\b(ne|n['\u2019]) ?(commit|push)\w* pas\b|\bpas de (commit|push|pr)\b|\blocal only\b", re.I)
+
+
+def asks_user(assistant: str) -> bool:
+    """The answer ends on a question to the user, so the user decides what comes next."""
+    return bool(assistant) and assistant.rstrip().rstrip("*_`) ").endswith("?")
+
+
+def held_back(users: list) -> bool:
+    """A message of the user's holds the work back from git, even an earlier one."""
+    return any(HOLD.search(u) for u in users)
+
+
+def edited_this_turn(gate, root: Path, record: dict) -> bool:
+    """True when files changed since this turn began (or since session start when no turn snapshot exists)."""
+    current = gate.fingerprint(root)
+    baseline = record.get("baseline")
+    if not baseline or current == baseline:
+        return False
+    turn = record.get("turn")
+    if isinstance(turn, dict) and turn.get("fingerprint") == current:
+        return False
+    return True
+
+
+def unshipped(root: Path, sid: str, users: list, assistant: str) -> list:
+    """The uncommitted files when the agent ends an editing turn with verified work left out of git, on the user's
+    own repository, without a question to the user and with no message of the user's holding it back. Else []."""
+    if asks_user(assistant) or held_back(users):
+        return []
+    safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in sid)[:80]
+    try:
+        record = json.loads((root / ".majesty" / "state" / "sessions" / f"{safe}.json").read_text())
+    except (OSError, ValueError, AttributeError):
+        return []  # with no record of where the session started, edits the user made by hand cannot be told apart
+    try:
+        mine = (root / ".majesty" / "state" / "ownership-settled").read_text().strip() == "mine"
+    except OSError:
+        return []
+    files = [f for f in uncommitted(root) if not f.startswith(".majesty/")]
+    if not mine or not files or not C.git(root, "remote", "get-url", "origin"):
+        return []
+    gate = excalibur()
+    if not edited_this_turn(gate, root, record):
+        return []
+    files = left_by_session(gate, root, files, record.get("dirty"))
+    patterns, _ = warden().rules(root)
+    files = [f for f in files if not warden().forbidden(f, patterns)]  # the user keeps these out of git on purpose
+    return files if files and gate.status(root)[0] == "verified" else []
+
+
+def left_by_session(gate, root: Path, files: list, at_start) -> list:
+    """The uncommitted paths minus files that were already uncommitted, with the same content, when the session
+    started. Git shows a wholly untracked folder as one path ending in /, which stays only if a file in it is new or
+    changed."""
+    if not isinstance(at_start, dict):
+        return files
+    now_dirty = gate.dirty_files(root)
+    moved = [path for path, digest in now_dirty.items() if at_start.get(path) != digest]
+    kept = []
+    for shown in files:
+        f = porcelain_path(shown)
+        if f.endswith("/"):
+            if any(path.startswith(f) for path in moved):
+                kept.append(shown)
+        elif f not in now_dirty or f in moved:
+            kept.append(shown)
+    return kept
+
+
+def porcelain_path(shown: str) -> str:
+    """The plain path of a `git status --porcelain` entry: the target of a rename, without git's C-style quotes."""
+    path = shown.split(" -> ")[-1]
+    if len(path) > 1 and path[0] == path[-1] == '"':
+        try:
+            path = path[1:-1].encode("latin-1", "backslashreplace").decode("unicode_escape").encode("latin-1").decode()
+        except (UnicodeError, ValueError):
+            pass
+    return path
+
+
+def fire(root: Path, agent: str, rule: str, entry: dict):
+    """A nudge or block that goes out: in the project's log and in the gate log with its decree id for hoard."""
+    append_log(root, entry)
+    R.log_event(root, agent, "nudge", entry.get("kind", ""), rule=rule)
+
+
+def nudge(root: Path, payload: dict, agent: str = "?"):
+    """Deterministic stop-hook checks: ledger hygiene (`regent.ledger`), explicit batch queue (`regent.more`), and
+    verified files edited this turn left uncommitted on the user's own repository (`regent.ship`)."""
+    sid = str(payload.get("session_id") or payload.get("conversation_id") or payload.get("conversationId") or "")
+    path = payload.get("transcript_path") or cursor_transcript(root, payload)
+    users, assistant = turns(Path(path)) if path and Path(path).is_file() else ([], "")
+    if payload.get("last_assistant_message"):
+        assistant = payload["last_assistant_message"]
+    log = read_log(root)
+
+    if assistant:
+        record_proposal(root, log, sid, assistant)
+
+    def first(kind):
+        return not any(e.get("kind") == kind and e.get("session") == sid for e in log)
+
+    probs = L.problems(L.load(root))
+    ledger_sent = sum(1 for e in log if e.get("kind") == "ledger" and e.get("session") == sid)
+    if probs and ledger_sent < LEDGER_BLOCKS:
+        fire(root, agent, "regent.ledger", {"kind": "ledger", "at": now(), "session": sid})
+        return ("regent: tasks/todo.md fails `regent check`:\n"
+                + "\n".join(f"- {p}" for p in probs[:6])
+                + "\nFix the task ledger before stopping.")
+
+    if queue_active(root):
+        ready = [t.id for t in L.ready(L.load(root))]
+        if not ready:
+            queue_file(root).unlink(missing_ok=True)
+        elif not asks_user(assistant):
+            sent = [e.get("task") for e in log if e.get("kind") == "more" and e.get("session") == sid]
+            if sent.count(ready[0]) < STUCK:
+                fire(root, agent, "regent.more", {"kind": "more", "at": now(), "session": sid, "task": ready[0]})
+                return (f"regent: queue is active and {len(ready)} task(s) can start now "
+                        f"({', '.join(ready[:6])}{', ...' if len(ready) > 6 else ''}). Take {ready[0]} now, prove it "
+                        f"and check it off, then the next. End with a question if you need the user's decision, or "
+                        f"run `regent queue stop` to pause.")
+
+    files = unshipped(root, sid, users, assistant) if first("ship") else []
+    if files:
+        fire(root, agent, "regent.ship", {"kind": "ship", "at": now(), "session": sid})
+        return (f"regent: the work is verified and {len(files)} file(s) are not committed "
+                f"({', '.join(files[:4])}{', ...' if len(files) > 4 else ''}), on the user's own repository. A finished "
+                f"slice is committed on a branch named in plain words, pushed and opened as a PR, without asking. Do "
+                f"that now and give the PR link. Merge only when the user asked for it. A file that is not meant for "
+                f"git is kept out with `regent local FILE`, which the user sees in the next brief.")
+    return None
+
+
+def active(root: Path) -> bool:
+    return (root / ".majesty").is_dir() or (root / "tasks" / "todo.md").is_file()
+
+
+def cmd_delta(args) -> int:
+    root = C.worktree_root()
+    if not C.gh_repo(root):
+        print("no GitHub origin here")
+        return 0
+    first = not T.store_path(root, "cli").exists()
+    text = T.delta(root, "cli", force=args.now)
+    print(text or ("recorded what GitHub shows now; the next run says what changed" if first else "nothing new on GitHub"))
+    return 0
+
+
+def cmd_hook(args) -> int:
+    raw = sys.stdin.read() if not sys.stdin.isatty() else ""
+    try:
+        payload = json.loads(raw) if raw.strip() else {}
+    except ValueError:
+        payload = {}
+    if R.second_hand_hook(args.agent, payload):
+        return 0
+    cwd = (payload.get("cwd") or (payload.get("workspace_roots") or [None])[0]
+           or (payload.get("workspacePaths") or [None])[0] or os.getcwd())
+    top = C.git(cwd, "rev-parse", "--show-toplevel")
+    root = Path(top) if top else None
+    if not root or not active(root):
+        if args.agent == "antigravity":
+            print(json.dumps({"decision": "stop"} if args.event == "stop" else {}))
+        elif args.agent == "cursor":
+            print("{}")
+        return 0
+    if args.event == "session-start":
+        sid = str(payload.get("session_id") or payload.get("conversation_id") or payload.get("conversationId") or "") or None
+        text = brief(root, skip_id=sid, agent=args.agent)
+        if args.agent == "cursor":  # Cursor hooks cannot inject context; Cursor agents run `regent brief` themselves
+            print("{}")
+        elif args.agent == "antigravity":
+            print(json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": text}}]} if text.strip() else {}))
+        else:
+            print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}}))
+        return 0
+    if args.event == "prompt":
+        sid = str(payload.get("session_id") or payload.get("conversation_id") or payload.get("conversationId") or "")
+        text = T.delta(root, sid) if sid and args.agent not in ("cursor", "antigravity") else None
+        if args.agent == "cursor":  # beforeSubmitPrompt cannot add context
+            print(json.dumps({"continue": True}))
+        elif args.agent == "antigravity":
+            print("{}")
+        elif text:
+            print(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": text}}))
+        return 0
+    refresh_watch()
+    head = C.git(root, "rev-parse", "--short", "HEAD")
+    state, _ = excalibur().status(root)
+    dirty = len([l for l in (C.git(root, "status", "--porcelain") or "").splitlines() if l.strip()])
+    facts = [e for e in read_log(root) if e.get("kind") == "facts"]
+    last = facts[-1] if facts else {}
+    if (last.get("head"), last.get("state"), last.get("dirty")) != (head, state, dirty):
+        base = last.get("head")
+        commits = (C.git(root, "log", "--format=%h %s", f"{base}..HEAD") or "").splitlines() if base else []
+        append_log(root, {"kind": "facts", "at": now(), "head": head, "state": state, "dirty": dirty,
+                          "commits": commits[:10]})
+    if args.agent == "antigravity" and payload.get("terminationReason") not in (None, "", "NO_TOOL_CALL"):
+        print(json.dumps({"decision": "stop"}))
+        return 0
+    if args.agent == "cursor" and (args.event != "stop" or payload.get("status") not in (None, "completed")):
+        print("{}")
+        return 0
+    reason = nudge(root, payload, args.agent)
+    if args.agent == "antigravity":
+        print(json.dumps({"decision": "continue", "reason": reason} if reason else {"decision": "stop"}))
+    elif args.agent == "cursor":  # no context can be injected in Cursor, but a stop can carry a follow-up message
+        print(json.dumps({"followup_message": reason} if reason else {}))
+    elif reason:
+        print(json.dumps({"decision": "block", "reason": reason}))
+    return 0
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="regent", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("brief")
+    p.add_argument("--max-bytes", type=int, default=MAX_BYTES)
+    p.set_defaults(fn=cmd_brief)
+    p = sub.add_parser("note")
+    p.add_argument("text")
+    p.add_argument("--decision", action="append")
+    p.add_argument("--open", action="append")
+    p.set_defaults(fn=cmd_note)
+    sub.add_parser("archive").set_defaults(fn=cmd_archive)
+    p = sub.add_parser("local")
+    p.add_argument("files", nargs="+")
+    p.add_argument("--undo", action="store_true")
+    p.set_defaults(fn=cmd_local)
+    sub.add_parser("check").set_defaults(fn=cmd_check)
+    p = sub.add_parser("task", help="one task's details", description="Print one task's details: its plan.md section, "
+                       "or else its section in a Markdown file its todo item or heading links to, then its todo.md "
+                       "section and its evidence.")
+    p.add_argument("id", help="the task ID, such as A3")
+    p.set_defaults(fn=cmd_task)
+    p = sub.add_parser("block", help="mark a task blocked so it is never Now or ready, with why")
+    p.add_argument("id")
+    p.add_argument("reason")
+    p.set_defaults(fn=cmd_block)
+    p = sub.add_parser("unblock", help="remove a task's blocked mark")
+    p.add_argument("id")
+    p.set_defaults(fn=cmd_unblock)
+    p = sub.add_parser("ready")
+    p.set_defaults(fn=cmd_ready)
+    p = sub.add_parser("queue", help="turn batch task-queue mode on or off")
+    p.add_argument("action", nargs="?", choices=["start", "stop", "status"], default="status")
+    p.set_defaults(fn=cmd_queue)
+    p = sub.add_parser("done")
+    p.add_argument("id")
+    p.add_argument("--commit")
+    p.add_argument("--evidence")
+    p.add_argument("--force", action="store_true")
+    p.set_defaults(fn=cmd_done)
+    sub.add_parser("prs").set_defaults(fn=cmd_prs)
+    p = sub.add_parser("status")
+    p.add_argument("--write", action="store_true")
+    p.set_defaults(fn=cmd_status)
+    p = sub.add_parser("sweep")
+    p.add_argument("--days", type=int, default=30)
+    p.add_argument("--yes", action="store_true")
+    p.set_defaults(fn=cmd_sweep)
+    p = sub.add_parser("delta")
+    p.add_argument("--now", action="store_true", help="ask GitHub even if it was asked less than 5 minutes ago")
+    p.set_defaults(fn=cmd_delta)
+    p = sub.add_parser("hook")
+    p.add_argument("agent", choices=["claude", "codex", "cursor", "antigravity"])
+    p.add_argument("event", choices=["session-start", "prompt", "stop", "session-end"])
+    p.set_defaults(fn=cmd_hook)
+    args = ap.parse_args(argv)
+    return args.fn(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

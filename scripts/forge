@@ -1,0 +1,576 @@
+#!/usr/bin/env python3
+"""forge: set a project up for majesty, and keep it that way.
+
+  forge init [--force] [--later]
+                           detect the checks, write .majesty/checks.json, then try each once
+  forge check [--budget N] check the project's majesty setup; exit 1 on any problem
+  forge debt               list the checks with known debt
+  forge accept NAME        record what NAME reports now as known debt. Only when the user asks
+
+excalibur runs the checks in .majesty/checks.json. Edit that file freely after
+init; forge init will not overwrite it without --force. A check may list
+"paths" so it runs only when those paths changed on the branch.
+
+forge init looks at the root and at project folders up to three levels down.
+A check that already fails at setup keeps running and its errors are recorded
+in .majesty/baseline.json as known debt. Only new errors block. The debt can
+only go down, and a check whose debt reaches zero is an ordinary check again.
+A check whose tool is not installed stays listed and reports MISSING.
+
+The setup is written before any check is tried, and each check prints its name
+and its time. Ctrl-C stops the trying, and --later skips it. A check not tried
+yet is marked "untried" in checks.json, and the first `excalibur run` tries it.
+What it reports then becomes known debt and that run says NOT verified, because
+nobody can tell old errors from new ones on a first try.
+
+forge init also keeps tasks/ out of git (.git/info/exclude) unless the
+repository already tracks it, writes a short AGENTS.md (and a CLAUDE.md that
+imports it) when the project has neither, and installs the git commit-msg hook that removes AI
+attribution from commit messages (heraldry git-hook), and the pre-commit
+hook that refuses never-commit files (warden init and warden git-hook).
+
+forge check fails when:
+- there is no verify command excalibur can find;
+- the commit-msg hook that removes AI attribution is missing;
+- the pre-commit hook that refuses never-commit files is missing;
+- docs/documentation-map.md exists and `scribe check` finds a problem;
+- tasks/todo.md is over 16 KB and still holds finished work (run regent archive);
+- tasks/todo.md has a task checked while a dependency is open, or a duplicate ID;
+- tasks/ exists but is neither ignored nor tracked by git;
+- AGENTS.md, CLAUDE.md or GEMINI.md is larger than the budget (default
+  8192 bytes). These files load in full at the start of every session, so
+  every byte costs tokens in every session. Move details to docs/ and link.
+"""
+import argparse
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+from collections import Counter
+from pathlib import Path, PurePosixPath
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import realms as R  # noqa: E402
+
+BUDGET = 8192
+TODO_BUDGET = 16384
+MANIFESTS = {"package.json", "pyproject.toml", "Cargo.toml", "go.mod", "pubspec.yaml"}
+SKIP_DIRS = {"node_modules", "vendor", "third_party", "tests", "test", "fixtures", "examples", "example", "samples",
+             "templates", "dist", "build", "target"}
+MAX_DEPTH = 3
+MAX_SUBPROJECTS = 12
+TRIAL_TIMEOUT = 600
+RETRY_UNDER = 60  # seconds. A failure this quick is tried once more before it counts as debt
+GATE_TARGETS = ("verify", "ci", "check")
+NOT_A_CHECK = re.compile(r"watch|:ui|debug|:dev|update", re.I)
+INSTRUCTION_FILES = ["AGENTS.md", "CLAUDE.md", "GEMINI.md"]
+RUN_LINE = re.compile(r"^(\s*)(?:- )?run:(.*)$")
+LAUNCHERS = {"npm", "pnpm", "yarn", "bun", "npx", "bunx", "uv", "uvx", "poetry", "pipenv", "pdm", "hatch", "run", "exec",
+             "python", "python3"}
+VALUE_FLAGS = {"-C", "-F", "--filter", "--prefix", "--dir", "--cwd", "--project", "-p", "--manifest-path"}
+TWO_WORD_TOOLS = {"cargo", "go", "flutter", "dart", "make", "ruff", "alembic", "deno"}
+VERIFYING = re.compile(r"test|lint|ruff|mypy|pyright|eslint|biome|tsc|clippy|\bvet\b|fmt|format|check|golangci|e2e|playwright|analyze", re.I)
+
+def project_root() -> Path:
+    p = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    return Path(p.stdout.strip()) if p.returncode == 0 else Path.cwd()
+
+
+def find_up(folder: Path, *names) -> bool:
+    """True if a file exists here or above, up to the repository root. A workspace member shares its root's lockfile."""
+    for current in [folder, *folder.parents]:
+        if any((current / name).exists() for name in names):
+            return True
+        if (current / ".git").exists():
+            return False
+    return False
+
+
+def node_scripts(root: Path) -> dict:
+    try:
+        return json.loads((root / "package.json").read_text()).get("scripts") or {}
+    except (OSError, ValueError):
+        return {}
+
+
+def node_runner(root: Path) -> str:
+    if find_up(root, "pnpm-lock.yaml"):
+        return "pnpm run -s"
+    if find_up(root, "yarn.lock"):
+        return "yarn -s"
+    if find_up(root, "bun.lockb", "bun.lock"):
+        return "bun run"
+    return "npm run -s"
+
+
+def make_text(root: Path) -> str:
+    """The root Makefile with the files its `include` lines name, where projects often keep their targets."""
+    mk = root / "Makefile"
+    if not mk.is_file():
+        return ""
+    text = mk.read_text(errors="ignore")
+    for line in re.findall(r"^-?include[ \t]+(.+)$", text, re.M):
+        patterns = re.findall(r"\$\(wildcard ([^)]+)\)", line) or [line]
+        for pattern in " ".join(patterns).split():
+            if "$" not in pattern:
+                for part in sorted(root.glob(pattern)):
+                    if part.is_file():
+                        text += "\n" + part.read_text(errors="ignore")
+    return text
+
+
+def project_gate(root: Path):
+    """The gate the project already declares, split into its parts when it lists them, so one failure hides nothing."""
+    text = make_text(root)
+    for target in GATE_TARGETS:
+        match = re.search(rf"^{target}:[ \t]*([^\n=]*)\n?(\t?)", text, re.M)
+        if match:
+            parts = match[1].split("|")[0].split()
+            if parts and not match[2]:
+                return [(part, f"make -s {part}") for part in parts]
+            return [(target, f"make -s {target}")]
+    scripts = node_scripts(root)
+    for name in ("verify", "ci"):
+        if name in scripts:
+            return [(name, f"{node_runner(root)} {name}")]
+    return []
+
+
+def node_steps(root: Path):
+    if not (root / "package.json").is_file():
+        return []
+    scripts = node_scripts(root)
+    run = node_runner(root)
+    steps = []
+    for name in ["lint", "typecheck", "type-check", "check-types", "check", "test", "build"]:
+        if name in scripts:
+            cmd = f"env CI=1 {run} {name}" if name == "test" else f"{run} {name}"
+            steps.append((name, cmd))
+    if "test" not in scripts:
+        for name in sorted(s for s in scripts if s.startswith("test:") and not NOT_A_CHECK.search(s)):
+            steps.append((re.sub(r"[^\w-]+", "-", name), f"env CI=1 {run} {name}"))
+    return steps
+
+
+def python_steps(root: Path):
+    pyproject = root / "pyproject.toml"
+    text = pyproject.read_text() if pyproject.is_file() else ""
+    if not text and not (root / "setup.py").exists() and not (root / "requirements.txt").exists():
+        return []
+    prefix = "uv run " if find_up(root, "uv.lock") else ""
+    steps = []
+    if "ruff" in text:
+        steps.append(("lint", f"{prefix}ruff check ."))
+    if "[tool.mypy]" in text:
+        steps.append(("typecheck", f"{prefix}mypy ."))
+    if "pytest" in text or (root / "tests").is_dir() or (root / "pytest.ini").exists():
+        steps.append(("test", f"{prefix}pytest -q"))
+    return steps
+
+
+def other_steps(root: Path):
+    steps = []
+    if (root / "Cargo.toml").is_file():
+        steps += [("lint", "cargo clippy -q -- -D warnings"), ("test", "cargo test -q")]
+    if (root / "go.mod").is_file():
+        steps += [("vet", "go vet ./..."), ("test", "go test ./...")]
+    if (root / "pubspec.yaml").is_file():
+        steps += [("analyze", "flutter analyze"), ("test", "flutter test")]
+    # The project's own `make lint` or `make test` replaces the guess for that role, since it runs what CI runs.
+    targets = set(re.findall(r"^([A-Za-z][\w-]*):", make_text(root), re.M))
+    roles = {"lint": {"lint", "vet", "analyze"}, "test": {"test"}}
+    for target in ("lint", "test"):
+        if target in targets:
+            steps = [step for step in steps if step[0] not in roles[target]]
+    steps += [(t, f"make -s {t}") for t in ("lint", "test") if t in targets]
+    return steps
+
+
+def stack_steps(root: Path):
+    return node_steps(root) + python_steps(root) + other_steps(root)
+
+
+def workspace_covered(root: Path):
+    """Manifest names whose subfolder copies the root's own workspace command already runs."""
+    covered = set()
+    try:
+        declared = "workspaces" in json.loads((root / "package.json").read_text()) or (root / "pnpm-workspace.yaml").exists()
+        if declared and node_steps(root):  # a root with no scripts of its own runs nothing for its members
+            covered.add("package.json")
+    except (OSError, ValueError):
+        pass
+    cargo = root / "Cargo.toml"
+    if cargo.is_file() and "[workspace]" in cargo.read_text(errors="ignore"):
+        covered.add("Cargo.toml")
+    return covered
+
+
+def subprojects(root: Path):
+    """Folders below the root that hold their own project, from files git tracks or would track."""
+    listed = git_out(root, "ls-files", "--cached", "--others", "--exclude-standard") or ""
+    wanted = MANIFESTS - workspace_covered(root)
+    found = set()
+    for line in listed.splitlines():
+        path = PurePosixPath(line)
+        folders = path.parts[:-1]
+        if path.name in wanted and 0 < len(folders) <= MAX_DEPTH and not any(
+                part.startswith(".") or part in SKIP_DIRS for part in folders):
+            found.add(path.parent)
+    ordered = sorted(found)
+    if len(ordered) > MAX_SUBPROJECTS:
+        print(f"forge: found {len(ordered)} subfolder projects, using the first {MAX_SUBPROJECTS}")
+    return ordered[:MAX_SUBPROJECTS]
+
+
+def detect(root: Path):
+    gate = project_gate(root)
+    if gate:
+        return gate
+    steps = stack_steps(root)
+    for folder in subprojects(root):
+        prefix = re.sub(r"[^\w-]+", "-", "-".join(folder.parts))
+        for name, cmd in stack_steps(root / folder):
+            steps.append((f"{prefix}-{name}", f"cd {shlex.quote(str(folder))} && {cmd}"))
+    return steps
+
+
+def workflow_commands(root: Path) -> list:
+    """Every shell line in .github/workflows, read without a YAML parser. Lines of a `run: |` block count one by one."""
+    commands = []
+    for path in sorted((root / ".github" / "workflows").glob("*.y*ml")):
+        block_indent = None
+        for line in path.read_text(errors="replace").splitlines():
+            indent = len(line) - len(line.lstrip())
+            if block_indent is not None:
+                if not line.strip():
+                    continue
+                if indent > block_indent:
+                    commands.append(line.strip())
+                    continue
+                block_indent = None
+            m = RUN_LINE.match(line)
+            if not m:
+                continue
+            value = m.group(2).strip()
+            if value[:1] in ("|", ">") or not value:
+                block_indent = len(m.group(1))
+            else:
+                commands.append(value.strip("'\""))
+    return [part.strip().rstrip("\\").strip() for command in commands for part in command.split("&&")
+            if part.strip() and not part.strip().startswith("#")]
+
+
+def command_key(command: str):
+    """What a command does, without how it is launched, so `env CI=1 pnpm run -s test` and `npm test` are both `test`."""
+    words = command.split("&&")[-1].split()
+    launched, kept, skip = False, [], False
+    for word in words:
+        if skip:
+            skip = False
+        elif word in VALUE_FLAGS:
+            skip = True
+        elif not word.startswith("-") and not ("=" in word and not kept) and word != "env":
+            kept.append(word)
+    while kept and kept[0] in LAUNCHERS:
+        launched = True
+        kept.pop(0)
+    if not kept or "$" in kept[0] or (kept[0] == "test" and not launched):  # `test -f x` is the shell's own test
+        return None
+    return " ".join(kept[:2]) if kept[0] in TWO_WORD_TOOLS and len(kept) > 1 else kept[0]
+
+
+def ci_gaps(root: Path, commands) -> list:
+    """Checks the project's CI runs that no local check covers, as written in the workflow."""
+    local = {command_key(command) for command in commands}
+    make_gates = {f"make {target}" for target in GATE_TARGETS}
+    if len(local) == 1 and local & (make_gates | set(GATE_TARGETS)):
+        return []  # one whole gate, whose parts are not visible from here
+    seen, gaps = set(), []
+    for command in workflow_commands(root):
+        key = command_key(command)
+        split_gate = key in make_gates and any(k and k.startswith("make ") for k in local)  # forge already ran its parts
+        if key and VERIFYING.search(key) and key not in local and key not in seen and not split_gate and "install" not in command.split():
+            seen.add(key)
+            gaps.append(command)
+    return gaps
+
+
+def write_checks(target: Path, kept, untried=()):
+    target.parent.mkdir(exist_ok=True)
+    checks = [dict({"name": name, "command": command}, **({"untried": True} if name in untried else {}))
+              for name, command in kept]
+    target.write_text(json.dumps({"version": 1, "checks": checks}, indent=1) + "\n")
+
+
+def record_debt(ex, root: Path, baseline: dict, name: str, lines, code):
+    baseline[name] = dict(ex.fingerprints(root, lines, code))
+    if ex.cannot_run(name, lines):
+        print(f"forge: {name} cannot run at all ({lines[-1][:100]}). The gate reports NOT verified until it runs.")
+    else:
+        print(f"forge: {name} already fails, kept as known debt ({ex.count_lines(sum(baseline[name].values()))}). Only new errors block.")
+
+
+def cmd_init(args) -> int:
+    root = project_root()
+    target = root / ".majesty" / "checks.json"
+    legacy = root / ".majesty" / "verify"
+    existing = next((p for p in (target, legacy) if p.exists()), None)
+    if existing and not args.force:
+        print(f"forge: {existing.relative_to(root)} already exists (use --force to replace it)")
+        return 1
+    ex = load_script("excalibur")
+    steps = detect(root)
+    own = [(ex.OWN_CHECK, "forge check")]
+    # The setup exists from the first second. Trying the checks can take minutes, and stopping it loses nothing.
+    write_checks(target, steps + own, untried={name for name, _ in steps})
+    if steps and args.later:
+        print(f"forge: found {len(steps)} check(s), none tried yet. The first `excalibur run` tries them.")
+    elif steps:
+        print(f"forge: found {len(steps)} check(s), trying each once (up to {TRIAL_TIMEOUT // 60} minutes each). "
+              "Ctrl-C stops here and leaves the rest for the first `excalibur run`.")
+    kept, baseline, untried = [], {}, set()
+    for i, (name, cmd) in enumerate(steps, 1):
+        if args.later or untried:
+            kept.append((name, cmd))
+            untried.add(name)
+            continue
+        print(f"forge: [{i}/{len(steps)}] {name} ({cmd[:70]}) ...", end=" ", flush=True)
+        started = time.time()
+        try:
+            code, lines = ex.run_one(root, cmd, dict(os.environ), TRIAL_TIMEOUT)
+            took = time.time() - started
+            print(("passed" if code == 0 else "timed out" if code is None else "failed") + f" in {took:.0f}s", flush=True)
+            # One failure may be the network, not debt. A slow check is not tried twice.
+            if code not in (0, None) and not ex.killed(code) and not ex.tool_missing(code, lines) and took < RETRY_UNDER:
+                code, lines = ex.run_one(root, cmd, dict(os.environ), TRIAL_TIMEOUT)
+                if code == 0:
+                    print(f"forge: {name} failed once and then passed, so it may be flaky. Kept as an ordinary check.")
+        except KeyboardInterrupt:
+            print("stopped", flush=True)
+            print(f"forge: stopped at {name}. It and the checks after it are tried by the first `excalibur run`.")
+            kept.append((name, cmd))
+            untried.add(name)
+            continue
+        if code is None or ex.killed(code):
+            print(f"forge: left out {name} (it timed out or was killed). Add it to .majesty/checks.json once it can finish.")
+            continue
+        kept.append((name, cmd))
+        if ex.tool_missing(code, lines):
+            print(f"forge: {name} cannot start here ({lines[-1][:100] if lines else 'tool not installed'}). Install what it needs.")
+        elif code != 0:
+            record_debt(ex, root, baseline, name, lines, code)
+    write_checks(target, kept + own, untried=untried)
+    found = ", ".join(n for n, _ in kept) or "nothing"
+    local_only = git_out(root, "rev-parse", "--git-dir") is not None and ex.R.repo_ownership(root) != "mine"
+    print(f"forge: wrote .majesty/checks.json ({found}). " + ("Run" if local_only else "Commit it, then run") + " `excalibur run` to try it.")
+    if not kept:
+        print("forge: no checks to run yet. The gate warns NOT verified and never blocks until you add one.")
+    gaps = ci_gaps(root, [cmd for _, cmd in kept])
+    if gaps:
+        print("forge: CI also runs these and no check here covers them. Add the ones that can run locally to .majesty/checks.json.")
+        print("\n".join(f"  {command}" for command in gaps))
+    exclude_tasks(root)
+    if local_only:
+        ex.report_kept_local("forge", ex.exclude_local_files(root))
+    write_agents_md(root, kept, local_only)
+    here = Path(__file__).resolve().parent
+    subprocess.run([sys.executable, str(here / "heraldry"), "git-hook"], cwd=root)
+    subprocess.run([sys.executable, str(here / "warden"), "init"], cwd=root)
+    subprocess.run([sys.executable, str(here / "warden"), "git-hook"], cwd=root)
+    if args.force:
+        legacy.unlink(missing_ok=True)
+        (root / ".majesty" / "state" / "baseline-seen.json").unlink(missing_ok=True)
+    code, lines = ex.run_one(root, "forge check", dict(os.environ), TRIAL_TIMEOUT)  # after the hooks, which it requires
+    if code not in (0, None) and not ex.tool_missing(code, lines):
+        record_debt(ex, root, baseline, ex.OWN_CHECK, lines, code)
+    ex.save_baseline(root, baseline)
+    return 0 if kept else 1
+
+
+def git_out(root: Path, *args):
+    p = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True)
+    return p.stdout.strip() if p.returncode == 0 else None
+
+
+def tasks_state(root: Path) -> str:
+    """ignored | tracked | exposed | none, for the tasks/ folder."""
+    if not (root / "tasks").is_dir():
+        return "none"
+    if git_out(root, "ls-files", "tasks"):
+        return "tracked"
+    probe = next((p for p in (root / "tasks").rglob("*") if p.is_file()), root / "tasks" / "todo.md")
+    p = subprocess.run(["git", "-C", str(root), "check-ignore", "-q", str(probe.relative_to(root))])
+    return "ignored" if p.returncode == 0 else "exposed"
+
+
+def exclude_tasks(root: Path):
+    """Keep the user's local task notes out of git, unless the repository already tracks them."""
+    if git_out(root, "rev-parse", "--git-dir") is None or git_out(root, "ls-files", "tasks"):
+        return
+    exclude = Path(git_out(root, "rev-parse", "--git-path", "info/exclude"))
+    exclude = exclude if exclude.is_absolute() else root / exclude
+    text = exclude.read_text() if exclude.exists() else ""
+    if not any(l.strip() in ("tasks/", "/tasks/", "tasks") for l in text.splitlines()):
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        exclude.write_text(text + ("" if text.endswith("\n") or not text else "\n") + "# majesty: local task notes\ntasks/\n")
+        print("forge: tasks/ added to .git/info/exclude (local notes are never committed)")
+
+
+def write_agents_md(root: Path, steps, local_only=False):
+    if (root / "AGENTS.md").exists() or (root / "CLAUDE.md").exists():
+        return
+    name = root.name
+    readme = root / "README.md"
+    if readme.is_file():
+        text = re.sub(r"^```.*?^```", "", readme.read_text(errors="replace"), flags=re.M | re.S)  # code comments look like titles
+        m = re.search(r"^#\s+(.+)$|<h1[^>]*>\s*([^<]+?)\s*</h1>", text, re.M)
+        name = (m.group(1) or m.group(2)).strip() if m else name
+    lines = [f"# AGENTS.md", "", f"{name}. Read README.md for what it is. Details belong in docs/, not here.", "",
+             "## Commands", "", "- `excalibur run` is the done-gate. It runs `.majesty/checks.json` and prints failures only."]
+    lines += [f"- `{cmd}` runs the {name_} check." for name_, cmd in steps]
+    lines += ["", "## Work", "",
+              "- Tasks live in `tasks/todo.md` and `tasks/plan.md`, local and never committed. Start with `regent brief`, "
+              "and use `regent task <ID>` for one task instead of reading the files whole."]
+    if (root / "docs" / "documentation-map.md").is_file():
+        lines.append("- The docs start at `docs/documentation-map.md`.")
+    lines += ["", "## Rules", ""]
+    if not R.attribution_allowed():
+        lines.append("- Never add AI attribution to commits or pull requests.")
+    if R.preferences().get("writing_rules") is not False:
+        lines.append("- No long dashes and no mid-sentence colons in what you write.")
+    lines += ["- Never append status or fix notes here."]
+    (root / "AGENTS.md").write_text("\n".join(lines) + "\n")
+    (root / "CLAUDE.md").write_text("@AGENTS.md\n")
+    print("forge: wrote AGENTS.md and CLAUDE.md (which imports it)." + ("" if local_only else " Review and commit them."))
+
+
+def hook_missing(root: Path, name: str, mark: str) -> bool:
+    def git(*a):
+        p = subprocess.run(["git", "-C", str(root), *a], capture_output=True, text=True)
+        return p.stdout.strip() if p.returncode == 0 else None
+    if git("rev-parse", "--git-dir") is None:
+        return False
+    hooks_path = git("config", "core.hooksPath")
+    hook = Path(root / hooks_path / name) if hooks_path else Path(git("rev-parse", "--git-path", f"hooks/{name}"))
+    if not hook.is_absolute():
+        hook = root / hook
+    return not (hook.is_file() and mark in hook.read_text(errors="replace"))
+
+
+def load_script(name: str):
+    """Load a sibling script without .py (excalibur, scribe) to reuse its functions."""
+    path = Path(__file__).resolve().parent / name
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, loader))
+    loader.exec_module(module)
+    return module
+
+
+def cmd_check(args) -> int:
+    root = project_root()
+    problems = []
+    if load_script("excalibur").verify_command(root)[0] is None:
+        problems.append("no verify command (run: forge init)")
+    if hook_missing(root, "commit-msg", "heraldry strip"):
+        problems.append("no commit-msg hook removing AI attribution (run: heraldry git-hook)")
+    if hook_missing(root, "pre-commit", "warden check"):
+        problems.append("no pre-commit hook refusing never-commit files (run: warden init, then warden git-hook)")
+    if tasks_state(root) == "exposed":
+        problems.append("tasks/ is neither ignored nor tracked by git, so a broad `git add` would commit it. "
+                        "Run forge init (adds it to .git/info/exclude), or commit it if the team shares it.")
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import ledger
+    problems += [f"tasks. {p}" for p in ledger.problems(ledger.load(root))]
+    todo = root / "tasks" / "todo.md"
+    if todo.is_file() and todo.stat().st_size > TODO_BUDGET:
+        # only finished work counts against the budget: open work keeps the structure its author gave it
+        regent = load_script("regent")
+        lines = todo.read_text(errors="replace").splitlines()
+        if regent.open_fence(lines):
+            problems.append(f"tasks/todo.md is {todo.stat().st_size:,} bytes, over the {TODO_BUDGET:,} budget, and a code "
+                            f"fence (```) in it is left open, so regent archive cannot read past it. Close the fence, "
+                            f"then run `regent archive`.")
+        elif regent.archivable(lines):
+            problems.append(f"tasks/todo.md is {todo.stat().st_size:,} bytes, over the {TODO_BUDGET:,} budget, and holds "
+                            f"finished work. Agents re-read it in every session. Run `regent archive` to move it to "
+                            f"tasks/done.md.")
+    for name in INSTRUCTION_FILES:
+        f = root / name
+        if f.is_file() and not f.is_symlink() and f.stat().st_size > args.budget:
+            size = f.stat().st_size
+            problems.append(f"{name} is {size:,} bytes, over the {args.budget:,} budget "
+                            f"(~{size // 4:,} tokens in every session). Move details to docs/ and link them.")
+    docs_problems = load_script("scribe").check(root)
+    problems += [f"docs. {p}" for p in docs_problems or []]
+    for p in problems:
+        print(f"  {p}")
+    print(f"forge: {len(problems)} problem(s)" if problems else "forge: ok")
+    return 1 if problems else 0
+
+
+def cmd_debt(args) -> int:
+    root = project_root()
+    ex = load_script("excalibur")
+    baseline = ex.load_baseline(root)
+    if not baseline:
+        print("forge: no known debt")
+        return 0
+    commands = {c["name"]: c["command"] for c in ex.load_checks(root) or []}
+    for name, known in sorted(baseline.items()):
+        print(f"  {name}: {ex.count_lines(sum(known.values()))}. See them with: {commands.get(name, 'unknown command')}")
+    print("forge: fix them and run `excalibur run`. The debt goes down by itself.")
+    return 0
+
+
+def cmd_accept(args) -> int:
+    root = project_root()
+    ex = load_script("excalibur")
+    command = {c["name"]: c["command"] for c in ex.load_checks(root) or []}.get(args.name)
+    if not command:
+        print(f"forge: no check called {args.name}")
+        return 1
+    code, lines = ex.run_one(root, command, dict(os.environ), TRIAL_TIMEOUT)
+    if code is None or ex.tool_missing(code, lines):
+        print(f"forge: {args.name} could not run, so nothing was accepted")
+        return 1
+    baseline = ex.load_baseline(root)
+    if code == 0:
+        print(f"forge: {args.name} passes, so there is nothing to accept")
+        baseline.pop(args.name, None)
+        ex.save_baseline(root, baseline)
+        return 0
+    current = ex.fingerprints(root, lines, code)
+    added = sum((current - Counter(baseline.get(args.name) or {})).values())
+    baseline[args.name] = dict(current)
+    ex.save_baseline(root, baseline)
+    print(f"forge: accepted {args.name}, {added} more known line(s). The next gate run reports this.")
+    return 0
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="forge", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("init")
+    p.add_argument("--force", action="store_true")
+    p.add_argument("--later", action="store_true",
+                   help="write the setup at once and try no check now. The first `excalibur run` tries them")
+    p.set_defaults(fn=cmd_init)
+    p = sub.add_parser("check")
+    p.add_argument("--budget", type=int, default=BUDGET)
+    p.set_defaults(fn=cmd_check)
+    sub.add_parser("debt").set_defaults(fn=cmd_debt)
+    p = sub.add_parser("accept")
+    p.add_argument("name")
+    p.set_defaults(fn=cmd_accept)
+    args = ap.parse_args(argv)
+    return args.fn(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

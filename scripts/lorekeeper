@@ -1,0 +1,591 @@
+#!/usr/bin/env python3
+"""lorekeeper: find the corrections the user keeps making, and what enforces each.
+
+Reads the user's own messages from local transcripts (Claude Code, Codex,
+Cursor), drops what the agent injected, groups corrections into the classes
+of lore/rules.json, and reports each class with the user's own words and
+the strongest layer that enforces it today. Classes held back only by prose
+are the next levers to turn into checks.
+
+mine also reads the gate log. Each time an agent set a rule aside (a waiver,
+or giving up after the last block) is grouped by its reason into the classes
+of lore/waivers.json, with the typed exception that now covers each class.
+Two alike that nothing covers are a proposal for a typed exception or a
+narrower trigger, shown as a report and never written as code.
+
+  lorekeeper mine [--since YYYY-MM-DD] [--project TEXT] [--examples N] [--json]
+  lorekeeper mine --compare YYYY-MM-DD     counts before and after that day (majesty's install, say)
+  lorekeeper watch [--quiet]               what crossed a threshold lately, saved for the session brief
+  lorekeeper discover [--since YYYY-MM-DD] [--limit N] [--model NAME] [--dry-run] [--json]
+                                           ask a model for corrections no class catches yet
+
+discover costs model calls, so run it on purpose. It takes your messages that
+match no class and that answer something the agent said, sends up to --limit
+of them (the most recent, cut to 300 characters each) to `claude -p` in one
+call, and asks for corrections that come back. Nothing the model says is
+trusted as a count. Each proposed class is checked here: its messages must
+exist, come from 2 or more sessions, and its patterns must compile and are
+run over all your messages. The report gives your own words and an entry
+ready for lore/rules.json. It never writes that file. --dry-run shows what
+would be sent and calls nothing.
+
+watch is the trigger. It names a class held only by prose that came back in 2
+or more sessions in the last 30 days, and a project whose done-gate took 30
+minutes or more in the last 7 days. It saves the result in
+~/.local/share/majesty/watch.json. regent's stop hook runs it at most once a
+day, and the brief shows one line in majesty's own repository, only when
+something crossed. It proposes nothing by itself. A lever is still built on
+purpose and merged by a person.
+
+A class with "after" patterns counts a message only when the agent's words
+just before it match one, so "it is still broken" counts after "fixed, try it"
+and not as the first message of a session. The agent's words are never printed.
+
+Noise removed before matching. Sessions the user did not type in (claude -p,
+codex exec, Codex subagents such as the approval reviewer), task
+notifications, injected AGENTS.md, skills, environment and permission
+blocks, command wrappers, system reminders and timestamps. A prompt
+repeated in 3 or more sessions on the same day (eval runs) counts once.
+"""
+import argparse
+import collections
+import datetime as dt
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import realms as R  # noqa: E402
+
+RULES = Path(__file__).resolve().parent.parent / "lore" / "rules.json"
+WAIVERS = RULES.parent / "waivers.json"
+ALIKE = 2  # waivers of one class, with no typed exception covering it, that make a proposal
+LAYERS = ["check", "hook", "prose"]  # strongest first
+LESSON_DAYS, LESSON_SESSIONS = 30, 2  # a prose-only class seen in this many sessions in this many days
+GATE_DAYS, GATE_MINUTES = 7, 30       # a project whose gate took this many minutes in this many days
+INJECTED = re.compile(
+    r"^\s*(<environment_context|<user_instructions|# AGENTS\.md|<permissions|The following is the Codex agent history|"
+    r"<turn_aborted|<skill|<user_shell_command|<command-name>|<command-message>|<local-command|<task-notification>|"
+    r"<bash-input>|<bash-stdout>|<bash-stderr>|\[Request interrupted|Caveat:|Base directory for this skill)")
+
+
+def clean(text: str) -> str:
+    text = re.sub(r"<system-reminder>.*?</system-reminder>", "", text, flags=re.S)
+    text = re.sub(r"<pasted_content.*?</pasted_content>", " ", text, flags=re.S)
+    text = re.sub(r"</?user_query>", "", text)
+    text = re.sub(r"^\s*<timestamp>.*?</timestamp>", "", text, flags=re.S)
+    return text.strip()
+
+
+def keep(text: str) -> bool:
+    return bool(text) and not INJECTED.match(text) and len(text) < 6000
+
+
+def mtime_date(f: Path) -> str:
+    return dt.datetime.fromtimestamp(f.stat().st_mtime).strftime("%Y-%m-%d")
+
+
+def typed(d: dict):
+    """The text the user typed in one row of a Claude Code or Cursor transcript, else None. A message sent while the agent is
+    working reaches it as a queued_command attachment, never as a user row, so it is read from there too."""
+    if d.get("isMeta") or d.get("isSidechain"):
+        return None
+    if d.get("type", d.get("role")) == "user":  # Cursor rows carry a role and no type
+        c = (d.get("message") or {}).get("content")
+        if isinstance(c, list) and any(isinstance(x, dict) and x.get("type") == "tool_result" for x in c):
+            return None
+    elif d.get("type") == "attachment":
+        a = d.get("attachment") or {}
+        if a.get("type") != "queued_command" or a.get("commandMode") != "prompt":
+            return None  # a task notification is queued the same way
+        c = a.get("prompt")
+    else:
+        return None
+    if isinstance(c, list):
+        c = " ".join(x.get("text", "") for x in c if isinstance(x, dict) and x.get("type") == "text")
+    return c if isinstance(c, str) else ""
+
+
+def lines_of(f: Path):
+    for line in open(f, errors="ignore"):
+        try:
+            yield json.loads(line)
+        except ValueError:
+            continue
+
+
+BEFORE_CHARS = 4000  # how much of the agent's last words is kept. A claim of done sits at the end
+AFTER_CHARS = 1500   # how much of that a class's after patterns read
+
+
+def said(parts) -> str:
+    """Text from a message's content, which is a string or a list of blocks."""
+    if isinstance(parts, str):
+        return parts
+    return " ".join(x.get("text") or "" for x in parts or [] if isinstance(x, dict) and x.get("type", "text") in (
+        "text", "output_text", "input_text"))
+
+
+def claude_messages(since):
+    """Yields agent, session, folder, date, the user's message, and what the agent said just before it."""
+    for f in (R.home() / ".claude" / "projects").glob("*/*.jsonl"):
+        if mtime_date(f) < since:
+            continue
+        before = ""
+        for d in lines_of(f):
+            if d.get("type") == "assistant" and not d.get("isSidechain"):
+                before = (before + " " + said((d.get("message") or {}).get("content")))[-BEFORE_CHARS:]
+            c = typed(d)
+            if c is None:
+                continue
+            if str(d.get("entrypoint", "")).startswith("sdk"):  # claude -p, run by a script, not typed by the user
+                break
+            t = clean(c)
+            if keep(t):
+                yield "claude", str(f), d.get("cwd") or "", (d.get("timestamp") or "")[:10], t, before.strip()
+                before = ""
+
+
+def codex_messages(since):
+    for f in (R.home() / ".codex" / "sessions").rglob("*.jsonl"):
+        if mtime_date(f) < since:
+            continue
+        cwd, seen, before = "", set(), ""
+        for d in lines_of(f):
+            p = d.get("payload") or {}
+            if p.get("type") == "agent_message":
+                before = (before + " " + str(p.get("message") or ""))[-BEFORE_CHARS:]
+            elif p.get("type") == "message" and p.get("role") == "assistant" and not before.strip():
+                before = said(p.get("content"))[-BEFORE_CHARS:]  # older sessions have no agent_message event
+            if d.get("type") == "session_meta":
+                cwd = p.get("cwd") or ""
+                source = p.get("source")
+                if isinstance(source, dict) or source == "exec":  # subagents (guardian reviews) and codex exec
+                    break
+                continue
+            if p.get("type") == "user_message":
+                t = clean(p.get("message") or "")
+            elif p.get("type") == "message" and p.get("role") == "user":
+                t = clean(" ".join(c.get("text", "") for c in p.get("content", []) if isinstance(c, dict)))
+            else:
+                continue
+            if keep(t) and t not in seen:  # the same prompt is recorded as an event and as a message
+                seen.add(t)
+                yield "codex", str(f), cwd, (d.get("timestamp") or "")[:10], t, before.strip()
+                before = ""
+
+
+def cursor_messages(since):
+    for f in (R.home() / ".cursor" / "projects").glob("*/agent-transcripts/**/*.jsonl"):
+        date = mtime_date(f)
+        if date < since:
+            continue
+        project = f.parts[f.parts.index("projects") + 1] if "projects" in f.parts else ""
+        before = ""
+        for d in lines_of(f):
+            if d.get("role") == "assistant":
+                before = (before + " " + said((d.get("message") or {}).get("content")))[-BEFORE_CHARS:]
+            if d.get("role") != "user":
+                continue
+            c = (d.get("message") or {}).get("content")
+            if isinstance(c, list):
+                c = " ".join(x.get("text", "") for x in c if isinstance(x, dict))
+            t = clean(c or "")
+            if keep(t):
+                yield "cursor", str(f), project, date, t, before.strip()
+                before = ""
+
+
+def messages(since, project=None):
+    out = []
+    for source in (claude_messages, codex_messages, cursor_messages):
+        for agent, session, cwd, date, text, before in source(since):
+            if date >= since and (not project or project in cwd):
+                out.append({"agent": agent, "session": session, "project": Path(cwd).name or cwd,
+                            "date": date, "text": text, "before": before})
+    # An eval run repeats one prompt across many sessions on one day: count it once.
+    groups = collections.defaultdict(list)
+    for m in out:
+        groups[(m["date"], re.sub(r"\s+", " ", m["text"]).strip().lower())].append(m)
+    kept = []
+    for items in groups.values():
+        if len({m["session"] for m in items}) >= 3:
+            kept.append(dict(items[0], repeated=len(items)))
+        else:
+            kept.extend(items)
+    return kept
+
+
+def load_rules():
+    rules = json.loads(RULES.read_text())["classes"]
+    for r in rules:
+        r["regex"] = re.compile("|".join(f"(?:{p})" for p in r["patterns"]), re.I)
+        r["after_regex"] = re.compile("|".join(f"(?:{p})" for p in r["after"]), re.I) if r.get("after") else None
+        layers = [e["layer"] for e in r["enforced_by"]]
+        r["strongest"] = next((l for l in LAYERS if l in layers), "none")
+    return rules
+
+
+def classify(msgs, rules):
+    """A message can belong to several classes, unless a matching class suppresses another."""
+    hits = collections.defaultdict(list)
+    for m in msgs:
+        matched = [r for r in rules if r["regex"].search(m["text"]) and (
+            not r["after_regex"] or r["after_regex"].search(m.get("before", "")[-AFTER_CHARS:]))]
+        suppressed = {s for r in matched for s in r.get("suppresses", [])}
+        for r in matched:
+            if r["id"] not in suppressed:
+                hits[r["id"]].append(m)
+    return hits
+
+
+def summarize(rules, hits, compare=None):
+    rows = []
+    for r in rules:
+        ms = hits.get(r["id"], [])
+        row = {"id": r["id"], "title": r["title"], "corrections": len(ms),
+               "sessions": len({m["session"] for m in ms}), "projects": sorted({m["project"] for m in ms if m["project"]}),
+               "last": max((m["date"] for m in ms), default=""), "strongest": r["strongest"],
+               "enforced_by": r["enforced_by"], "examples": [m for m in sorted(ms, key=lambda m: m["date"], reverse=True)]}
+        if compare:
+            row["before"] = sum(1 for m in ms if m["date"] < compare)
+            row["after"] = sum(1 for m in ms if m["date"] >= compare)
+        rows.append(row)
+    rows.sort(key=lambda r: (r["strongest"] != "prose", -r["sessions"], -r["corrections"]))
+    return rows
+
+
+def cmd_mine(args) -> int:
+    since = args.since or "2000-01-01"
+    msgs = messages(since, args.project)
+    rules = load_rules()
+    rows = summarize(rules, classify(msgs, rules), args.compare)
+    waivers = waiver_classes(gate_overrides(since, args.project))
+    if args.json:
+        for r in rows:
+            r["examples"] = [{k: m[k] for k in ("date", "project", "agent", "text")} for m in r["examples"][:args.examples]]
+        for r in waivers:
+            r["examples"] = r["examples"][:args.examples]
+        print(json.dumps({"messages": len(msgs), "classes": rows, "waivers": waivers}, indent=1, ensure_ascii=False))
+        return 0
+    agents = collections.Counter(m["agent"] for m in msgs)
+    print(f"lorekeeper: {len(msgs)} of your messages since {since} "
+          f"({', '.join(f'{a} {n}' for a, n in agents.items())}), after removing injected text and repeats")
+    head = f"{'class':20} {'corr':>4} {'sess':>4} {'last':>10}  {'strongest':9}"
+    print(head + ("  before/after" if args.compare else ""))
+    for r in rows:
+        mark = "  <- prose only, next lever" if r["strongest"] == "prose" and r["sessions"] >= 2 else ""
+        cmp = f"  {r['before']:>6}/{r['after']}" if args.compare else ""
+        print(f"{r['id']:20} {r['corrections']:>4} {r['sessions']:>4} {r['last']:>10}  {r['strongest']:9}{cmp}{mark}")
+    for r in rows:
+        if not r["corrections"]:
+            continue
+        print(f"\n## {r['id']}. {r['title']}")
+        print(f"enforced by {'; '.join(e['layer'] + ' (' + e['by'] + ')' for e in r['enforced_by'])}")
+        for m in r["examples"][:args.examples]:
+            text = re.sub(r"\s+", " ", m["text"])
+            print(f"- {m['date']} {m['project'] or '?'}. \"{text[:200]}{'...' if len(text) > 200 else ''}\"")
+    if waivers:
+        print_waivers(waivers, args.examples)
+    return 0
+
+
+def gate_overrides(since: str, project=None) -> list:
+    """Each waiver, give-up and contradicted override in the gate log since a day, outside throwaway folders, as
+    {ts, project, rule, event, detail, how}. how is the override's outcome from decree.episodes."""
+    import time
+    import decree as D
+    try:
+        lines = R.gate_log().read_text(errors="ignore").splitlines()
+    except OSError:
+        return []
+    events = []
+    for line in lines:
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        where = e.get("project", "")
+        if (e.get("ts", "")[:10] >= since and not where.startswith(("/tmp/", tempfile.gettempdir() + "/"))
+                and (not project or project in where)):
+            events.append(e)
+    outcome = {}
+    for run in D.episodes(events, time.time()):
+        outcome[(run["rule"], run["project"], run["end"])] = run["how"]
+    out = []
+    for e in events:
+        if e.get("event") in D.OVERRIDES:
+            rule = D.rule_of(e)
+            out.append({"ts": e.get("ts", ""), "project": e.get("project", ""), "rule": rule, "event": e["event"],
+                        "detail": str(e.get("detail", "")),
+                        "how": outcome.get((rule, e.get("project", ""), D._seconds(e.get("ts"))), "")})
+    return out
+
+
+def waiver_classes(overrides: list) -> list:
+    """[{id, title, rule, count, projects, last, covered_by, contradicted, propose, examples}] for the waivers, by
+    class and rule, then one row per rule for give-ups and waivers no class matched."""
+    classes = json.loads(WAIVERS.read_text())["classes"]
+    for c in classes:
+        c["regex"] = re.compile("|".join(f"(?:{p})" for p in c["patterns"]), re.I)
+    groups = collections.OrderedDict()
+    for o in overrides:
+        hit = next((c for c in classes if o["event"] == "waived" and c["regex"].search(o["detail"])), None)
+        if hit:
+            key, title, covered = hit["id"], hit["title"], hit["covered_by"]
+        elif o["event"] == "waived":
+            key, title, covered = "unclassified", "a waiver no class matches", ""
+        else:
+            key, title, covered = "gave-up", "the agent stopped after the last block, with no reason", ""
+        groups.setdefault((key, o["rule"]), {"id": key, "title": title, "rule": o["rule"], "covered_by": covered,
+                                             "items": []})["items"].append(o)
+    rows = []
+    for g in groups.values():
+        items = g.pop("items")
+        g.update(count=len(items), projects=sorted({Path(i["project"]).name for i in items}),
+                 last=max(i["ts"][:10] for i in items), contradicted=sum(i["how"] == "contradicted" for i in items),
+                 examples=[i["detail"] for i in sorted(items, key=lambda i: i["ts"], reverse=True)])
+        # Alike waivers with no typed exception are the next exception or a narrower trigger. A give-up carries no
+        # reason to type, so it proposes nothing.
+        g["propose"] = g["id"] not in ("gave-up",) and not g["covered_by"] and g["count"] >= ALIKE
+        rows.append(g)
+    rows.sort(key=lambda r: (not r["propose"], bool(r["covered_by"]), -r["count"]))
+    return rows
+
+
+def print_waivers(rows: list, examples: int):
+    print(f"\nThe gate's overrides, by the reason given. {ALIKE} alike with no typed exception make a proposal")
+    print(f"{'class':14} {'rule':22} {'n':>3} {'wrong':>5} {'last':>10}  covered by")
+    for r in rows:
+        mark = "  <- propose a typed exception or a narrower trigger" if r["propose"] else ""
+        print(f"{r['id']:14} {r['rule']:22} {r['count']:>3} {r['contradicted']:>5} {r['last']:>10}  "
+              f"{r['covered_by'] or '-'}{mark}")
+    for r in rows:
+        if r["propose"]:
+            print(f"\n## {r['id']} on {r['rule']}. {r['title']} ({', '.join(r['projects'])})")
+            for text in r["examples"][:examples]:
+                print(f"- \"{one_line(text, 200)}\"")
+
+
+DISCOVER_DAYS, DISCOVER_LIMIT, DISCOVER_CHARS = 90, 600, 300
+MIN_MESSAGES, MIN_SESSIONS = 3, 2  # a proposed class below this is one remark, not something that comes back
+PROMPT = """Below are messages one person typed to coding agents, numbered. Each one answered something an agent did.
+Find the corrections that come back: the person telling the agent it did something wrong, in the same way, several times.
+
+Already tracked, do not propose these again:
+{known}
+
+Rules.
+- A correction is about the agent's behaviour. A new task, a question, an idea or a bug report is not one.
+- Propose a class only when {min_messages} or more of the numbered messages show it.
+- Propose nothing when nothing comes back. An empty list is a good answer.
+- patterns are Python regular expressions, case-insensitive, matched against the person's message. Keep them short
+  and specific, in the language the person used.
+
+Answer with JSON only, no prose and no code fence:
+{{"classes": [{{"id": "kebab-case-name", "title": "what the agent did wrong, in one line", "messages": [numbers],
+"patterns": ["..."]}}]}}
+
+Messages:
+{messages}
+"""
+
+
+def candidates(since: str, limit: int) -> list:
+    """Messages no class catches, said in answer to the agent, most recent first."""
+    rules = load_rules()
+    kept = [m for m in messages(since) if m["before"] and 15 <= len(m["text"]) <= 2000
+            and not any(r["regex"].search(m["text"]) for r in rules)]
+    return sorted(kept, key=lambda m: m["date"], reverse=True)[:limit]
+
+
+def one_line(text: str, n: int) -> str:
+    text = re.sub(r"\s+", " ", text).strip()
+    return text if len(text) <= n else text[:n] + "..."
+
+
+def ask_model(prompt: str, model: str) -> str:
+    """The model's answer. MAJESTY_MODEL_CMD replaces the command, for tests. It reads the prompt on stdin."""
+    override = os.environ.get("MAJESTY_MODEL_CMD")
+    cmd = shlex.split(override) if override else ["claude", "-p", "--model", model, "--setting-sources", "project"]
+    with tempfile.TemporaryDirectory(prefix="lorekeeper-") as cwd:  # no project instructions, hooks or skills
+        p = subprocess.run(cmd, input=prompt, cwd=cwd, capture_output=True, text=True, timeout=600)
+    if p.returncode != 0:
+        raise RuntimeError((p.stderr or p.stdout).strip()[-300:] or f"exit {p.returncode}")
+    return p.stdout
+
+
+def judge(answer: str, sent: list, everything: list) -> tuple:
+    """(classes that hold up, why the others were dropped). Counts come from the messages, never from the model."""
+    found = re.search(r"\{.*\}", answer, re.S)
+    try:
+        proposed = json.loads(found.group(0))["classes"] if found else None
+    except (ValueError, KeyError, TypeError):
+        proposed = None
+    if not isinstance(proposed, list):
+        raise RuntimeError("the model did not answer with the JSON asked for")
+    known = {r["id"] for r in load_rules()}
+    kept, dropped = [], []
+    for c in proposed:
+        if not isinstance(c, dict):
+            continue
+        cid = re.sub(r"[^a-z0-9]+", "-", str(c.get("id", "")).lower()).strip("-") or "unnamed"
+        cited = [sent[i - 1] for i in c.get("messages") or [] if isinstance(i, int) and 1 <= i <= len(sent)]
+        sessions = len({m["session"] for m in cited})
+        patterns = []
+        for pattern in c.get("patterns") or []:
+            try:
+                re.compile(pattern)
+                patterns.append(pattern)
+            except (re.error, TypeError):
+                pass
+        if cid in known:
+            dropped.append(f"{cid}: already a class")
+        elif len(cited) < MIN_MESSAGES or sessions < MIN_SESSIONS:
+            dropped.append(f"{cid}: {len(cited)} messages in {sessions} sessions, under the threshold")
+        else:
+            regex = re.compile("|".join(f"(?:{p})" for p in patterns), re.I) if patterns else None
+            hits = [m for m in everything if regex and regex.search(m["text"])]
+            kept.append({"id": cid, "title": one_line(str(c.get("title", "")), 120), "messages": len(cited),
+                         "sessions": sessions, "patterns": patterns,
+                         "pattern_hits": len(hits), "pattern_sessions": len({m["session"] for m in hits}),
+                         "pattern_finds_cited": sum(1 for m in cited if regex and regex.search(m["text"])),
+                         "examples": [{k: m[k] for k in ("date", "project", "agent", "text")} for m in cited],
+                         "rule": {"id": cid, "title": one_line(str(c.get("title", "")), 120), "patterns": patterns,
+                                  "enforced_by": [{"layer": "prose", "by": "nothing yet"}]}})
+    kept.sort(key=lambda c: (-c["sessions"], -c["messages"]))
+    return kept, dropped
+
+
+def cmd_discover(args) -> int:
+    since = args.since or (dt.date.today() - dt.timedelta(days=DISCOVER_DAYS)).isoformat()
+    sent = candidates(since, args.limit)
+    listing = "\n".join(f"{i}. {one_line(m['text'], DISCOVER_CHARS)}" for i, m in enumerate(sent, 1))
+    prompt = PROMPT.format(known="\n".join(f"- {r['title']}" for r in load_rules()), messages=listing,
+                           min_messages=MIN_MESSAGES)
+    size = f"{len(sent)} messages since {since}, about {len(prompt) // 4:,} tokens"
+    if args.dry_run or len(sent) < MIN_MESSAGES:
+        print(f"lorekeeper: would send {size}. Nothing sent." if args.dry_run else
+              f"lorekeeper: only {len(sent)} messages since {since} match no class. Nothing sent.")
+        return 0
+    print(f"lorekeeper: sending {size} to {args.model}", file=sys.stderr)
+    try:
+        kept, dropped = judge(ask_model(prompt, args.model), sent, messages("2000-01-01"))
+    except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
+        print(f"lorekeeper: no result ({e})")
+        return 1
+    if args.json:
+        print(json.dumps({"sent": len(sent), "since": since, "classes": kept, "dropped": dropped}, indent=1, ensure_ascii=False))
+        return 0
+    print(f"lorekeeper: {len(kept)} new class(es) hold up, {len(dropped)} dropped")
+    for line in dropped:
+        print(f"  dropped {line}")
+    for c in kept:
+        print(f"\n## {c['id']}. {c['title']}")
+        print(f"{c['messages']} messages in {c['sessions']} sessions. Its patterns find {c['pattern_finds_cited']} of them, "
+              f"and {c['pattern_hits']} messages in {c['pattern_sessions']} sessions overall.")
+        for m in c["examples"][:args.examples]:
+            print(f"- {m['date']} {m['project'] or '?'}. \"{one_line(m['text'], 200)}\"")
+        print("Entry for lore/rules.json, after you read the examples and fix the patterns:")
+        print(json.dumps(c["rule"], indent=1, ensure_ascii=False))
+    return 0
+
+
+def watch_path() -> Path:
+    return R.home() / ".local" / "share" / "majesty" / "watch.json"
+
+
+def slow_gates(since: str) -> list:
+    """Projects whose done-gate cost the most lately, from the log excalibur writes."""
+    try:
+        lines = R.gate_log().read_text(errors="ignore").splitlines()
+    except OSError:
+        return []
+    runs = collections.defaultdict(list)
+    for line in lines:
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        project = e.get("project", "")
+        if e.get("event") == "run" and e.get("ts", "")[:10] >= since and not project.startswith(
+                ("/tmp/", tempfile.gettempdir() + "/")):
+            runs[project].append(e.get("seconds") or 0)
+    rows = [(round(sum(secs) / 60), len(secs), Path(project).name) for project, secs in runs.items()]
+    return [f"{name} gate {minutes} min over {n} runs" for minutes, n, name in sorted(rows, reverse=True)
+            if minutes >= GATE_MINUTES]
+
+
+def watch(today: dt.date) -> dict:
+    rules = load_rules()
+    rows = summarize(rules, classify(messages((today - dt.timedelta(days=LESSON_DAYS)).isoformat()), rules))
+    lessons = [f"{r['id']} {r['corrections']} corrections in {r['sessions']} sessions" for r in rows
+               if r["strongest"] == "prose" and r["sessions"] >= LESSON_SESSIONS]
+    return {"at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "lessons": lessons,
+            "gates": slow_gates((today - dt.timedelta(days=GATE_DAYS)).isoformat())}
+
+
+def watch_line(found: dict) -> str:
+    """One line for the brief, or nothing when no threshold was crossed."""
+    parts = []
+    if found.get("lessons"):
+        parts.append(f"prose-only corrections in {LESSON_DAYS} days ({'; '.join(found['lessons'])})")
+    if found.get("gates"):
+        parts.append(f"slow gates in {GATE_DAYS} days ({'; '.join(found['gates'])})")
+    if not parts:
+        return ""
+    return ("**Lessons.** " + ", and ".join(parts) + ". When the user asks to improve majesty, read `lorekeeper mine` "
+            "or `hoard --gate`, build one lever with its proof and open a PR. Never merge it yourself.")
+
+
+def cmd_watch(args) -> int:
+    found = watch(dt.date.fromisoformat(args.today) if args.today else dt.date.today())
+    path = watch_path()
+    if not R.home().is_dir():  # started in the background by a stop hook whose home has gone since
+        return 0
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")  # the brief may read while this writes
+    tmp.write_text(json.dumps(found, indent=1) + "\n")
+    tmp.replace(path)
+    if not args.quiet:
+        for line in found["lessons"] + found["gates"]:
+            print(f"lorekeeper: {line}")
+        if not found["lessons"] and not found["gates"]:
+            print("lorekeeper: nothing crossed a threshold")
+    return 0
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="lorekeeper", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("mine")
+    p.add_argument("--since")
+    p.add_argument("--project", help="only messages whose working folder contains this text")
+    p.add_argument("--examples", type=int, default=3)
+    p.add_argument("--compare", help="split the counts before and after this day")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_mine)
+    p = sub.add_parser("discover")
+    p.add_argument("--since")
+    p.add_argument("--limit", type=int, default=DISCOVER_LIMIT)
+    p.add_argument("--model", default="sonnet")
+    p.add_argument("--examples", type=int, default=4)
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_discover)
+    p = sub.add_parser("watch")
+    p.add_argument("--quiet", action="store_true")
+    p.add_argument("--today", help=argparse.SUPPRESS)
+    p.set_defaults(fn=cmd_watch)
+    args = ap.parse_args(argv)
+    return args.fn(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

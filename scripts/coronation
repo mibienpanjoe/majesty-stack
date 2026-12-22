@@ -1,0 +1,526 @@
+#!/usr/bin/env python3
+"""coronation: install majesty's skills into every agent.
+
+Links each folder in skills/ into the user-level skill folders that the
+supported agents read (see realms.py), links the majesty commands
+(excalibur, forge, hoard, coronation) into ~/.local/bin, and adds the
+excalibur done-gate hooks to Claude Code, Codex and Cursor (see
+hookconf.py). Only symlinks that point into this repository, and hook
+entries that call excalibur, are ever created, replaced or removed.
+Anything else is left alone and reported as a conflict.
+
+Output lists changes and problems only, plus one summary line per realm.
+
+  coronation install [--dry-run] [--realm NAME ...] [--no-hooks]
+  coronation status   (from a clone that is not installed, it reports on the installed one)
+  coronation uninstall [--dry-run]
+  coronation retire-legacy [--dry-run]
+  coronation land [PR] [--ci-wait SECONDS] [--merge]
+
+land waits for a pull request's CI. On a repository the logged-in gh user owns
+that is not a fork, or with --merge, it then merges, updates this clone and the installed one,
+reinstalls and runs the gate. On any other repository it leaves the PR open for
+its reviewer. It refuses when CI reported no checks, since no checks is not a
+pass.
+"""
+import argparse
+import datetime as dt
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import hookconf  # noqa: E402
+import realms as R  # noqa: E402
+
+COMMANDS = ["excalibur", "heraldry", "warden", "forge", "scribe", "regent", "hoard", "lorekeeper", "squire", "atlas", "chronicle", "coronation"]
+RETIRED_COMMANDS = ["stronghold", "scroll", "bard", "muster"]  # links left by older installs
+AGENT_HOMES = {
+    "claude": (".claude",),
+    "codex": (".codex",),
+    "cursor": (".cursor",),
+    "antigravity": (".gemini/antigravity-cli", ".gemini/antigravity", ".gemini/antigravity-ide", ".gemini/config"),
+}
+
+
+def bin_dir() -> Path:
+    return R.home() / ".local" / "bin"
+
+
+def present_agents() -> list:
+    return [a for a, dirs in AGENT_HOMES.items() if any((R.home() / d).is_dir() for d in dirs)]
+
+
+def short(p: Path) -> str:
+    h = str(R.home())
+    s = str(p)
+    return "~" + s[len(h):] if s.startswith(h) else s
+
+
+def link_target(link: Path) -> Path:
+    """Where a symlink points, as an absolute path (the target may not exist)."""
+    t = Path(os.readlink(link))
+    return Path(os.path.normpath(t if t.is_absolute() else link.parent / t))
+
+
+def points_into(link: Path, root: Path) -> bool:
+    return link.is_symlink() and str(link_target(link)).startswith(str(root.resolve()) + os.sep)
+
+
+def is_ours(link: Path, src: Path) -> bool:
+    return link.is_symlink() and link_target(link) == src.resolve()
+
+
+def selected_realms(names):
+    all_realms = R.realms()
+    if not names:
+        return all_realms
+    unknown = [n for n in names if n not in all_realms]
+    if unknown:
+        sys.exit(f"unknown realm: {', '.join(unknown)} (known: {', '.join(all_realms)})")
+    return {n: all_realms[n] for n in names}
+
+
+def other_install() -> Path:
+    """The majesty clone ~/.local/bin's commands run, when it is not this one, else None."""
+    installed = installed_repo()
+    if installed.resolve() != R.REPO.resolve() and (installed / "scripts" / "coronation").is_file():
+        return installed
+    return None
+
+
+def install(args) -> int:
+    other = other_install()
+    if other and args.move and (args.no_hooks or args.realm):
+        print("coronation: --move takes skills, commands and hooks together, so it does not go with --no-hooks "
+              "or --realm.")
+        return 1
+    if other and not args.move:
+        # An install from a dev clone pointed the hooks at it while `excalibur` stayed on the installed
+        # clone. The two versions disagreed on what a run records, and the stop hook called every run stale.
+        print(f"coronation: the commands in {short(bin_dir())} run {short(other)}, not this clone. Installing here "
+              f"would point the hooks at one version and the commands at another. Update that one instead:\n"
+              f"  git -C {short(other)} pull --ff-only && {short(other)}/scripts/coronation install\n"
+              f"or pass --move to make this clone the installed one.")
+        return 1
+    if other:
+        MOVING.append(other)
+    skills = R.repo_skills()
+    conflicts = 0
+    for realm, folder in selected_realms(args.realm).items():
+        added, replaced, pruned = [], [], []
+        if not folder.is_dir():
+            if not args.dry_run:
+                folder.mkdir(parents=True, exist_ok=True)
+        for name, src in skills.items():
+            link = folder / name
+            if link.is_symlink():
+                if is_ours(link, src):
+                    continue
+                if points_into(link, R.SKILLS) or move_skill_from(link):
+                    replaced.append(name)
+                    if not args.dry_run:
+                        link.unlink()
+                        link.symlink_to(src)
+                    continue
+                conflicts += 1
+                print(f"  conflict {short(link)} -> {short(link_target(link))} (not majesty's; left alone)")
+            elif link.exists():
+                conflicts += 1
+                print(f"  conflict {short(link)} is a real folder (not majesty's; left alone)")
+            else:
+                added.append(name)
+                if not args.dry_run:
+                    link.symlink_to(src)
+        if folder.is_dir():
+            for entry in sorted(folder.iterdir()):
+                if entry.is_symlink() and (points_into(entry, R.SKILLS) or move_skill_from(entry)) and entry.name not in skills:
+                    pruned.append(entry.name)
+                    if not args.dry_run:
+                        entry.unlink()
+        for n in added:
+            print(f"  + {realm}/{n}")
+        for n in replaced:
+            print(f"  ~ {realm}/{n} (relinked)")
+        for n in pruned:
+            print(f"  - {realm}/{n} (no longer in skills/)")
+        if args.dry_run:
+            print(f"{realm:7} {short(folder)}: {len(added)} to add, {len(replaced)} to relink,"
+                  f" {len(pruned)} to prune (dry run)")
+        else:
+            linked = sum(1 for n, src in skills.items() if is_ours(folder / n, src))
+            print(f"{realm:7} {short(folder)}: {linked}/{len(skills)} linked")
+    for link in links_outside_realms():
+        print(f"  - {short(link)} (outside the realms; an agent would see it twice)")
+        if not args.dry_run:
+            link.unlink()
+    conflicts += install_commands(args.dry_run)
+    if not args.no_hooks:
+        conflicts += install_hooks(args.dry_run)
+    return 1 if conflicts else 0
+
+
+MOVING = []  # the clone `install --move` takes the commands from
+
+
+def move_from(link: Path) -> bool:
+    """A command link into the clone --move leaves."""
+    return bool(MOVING) and points_into(link, MOVING[0])
+
+
+def move_skill_from(link: Path) -> bool:
+    """A skill link into the skills/ of the clone --move leaves. A user's own link elsewhere in it stays."""
+    return bool(MOVING) and points_into(link, MOVING[0] / "skills")
+
+
+def install_commands(dry_run: bool) -> int:
+    conflicts, added = 0, []
+    for name in RETIRED_COMMANDS:
+        link = bin_dir() / name
+        if link.is_symlink() and (points_into(link, R.REPO) or move_from(link)):
+            print(f"  - bin/{name} (retired)")
+            if not dry_run:
+                link.unlink()
+    for name in COMMANDS:
+        src, link = R.REPO / "scripts" / name, bin_dir() / name
+        if is_ours(link, src):
+            continue
+        if link.is_symlink() and (points_into(link, R.REPO) or move_from(link)):
+            if not dry_run:
+                link.unlink()  # an older majesty link, or one into the clone --move leaves: replace it
+        elif link.exists() or link.is_symlink():
+            conflicts += 1
+            print(f"  conflict {short(link)} exists and is not majesty's (left alone)")
+            continue
+        added.append(name)
+        if not dry_run:
+            bin_dir().mkdir(parents=True, exist_ok=True)
+            link.symlink_to(src)
+    for n in added:
+        print(f"  + bin/{n}")
+    print(f"{'bin':7} {short(bin_dir())}: {len(COMMANDS) - conflicts}/{len(COMMANDS)} commands"
+          f"{' (dry run)' if dry_run else ''}")
+    return conflicts
+
+
+def install_hooks(dry_run: bool) -> int:
+    problems = 0
+    for agent in present_agents():
+        path = hookconf.targets()[agent]
+        before = hookconf.state(agent)
+        if before == "invalid":
+            problems += 1
+            print(f"  conflict {short(path)} is not valid JSON (left alone)")
+            continue
+        if before != "installed" and not dry_run:
+            hookconf.install(agent)
+            if agent == "codex":
+                print("  codex runs new hooks only once trusted. Open `codex` and choose "
+                      "\"Trust all and continue\" (or use /hooks).")
+        after = before if dry_run else hookconf.state(agent)
+        note = " (dry run)" if dry_run and before != "installed" else ""
+        print(f"{'hooks':7} {agent:6} {short(path)}: {after}{note}")
+    if "claude" in present_agents() and hookconf.attribution_state() != "off" and not R.attribution_allowed():
+        if not dry_run:
+            hookconf.attribution_off()
+        print(f"{'attrib':7} claude ~/.claude/settings.json: "
+              f"{'off' if not dry_run else 'would turn off (dry run)'}")
+    return problems
+
+
+def links_outside_realms() -> list:
+    """majesty links in skill folders that are not realms, such as ~/.gemini/skills."""
+    realm_dirs = {str(d) for d in R.realms().values()}
+    out = []
+    for d in R.all_skill_dirs():
+        if str(d) in realm_dirs or not d.is_dir():
+            continue
+        out += [e for e in sorted(d.iterdir()) if points_into(e, R.SKILLS) or move_skill_from(e)]
+    return out
+
+
+def clone_state() -> str:
+    """How this clone compares with origin/main, or "" when it has no such remote branch. Reporting only."""
+    def git(*args, timeout=30):
+        env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+        try:
+            return subprocess.run(["git", "-C", str(R.REPO), *args], env=env, capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return None
+    fetch = git("fetch", "-q", "origin", "main", timeout=10)
+    reached = fetch is not None and fetch.returncode == 0
+    count = git("rev-list", "--count", "HEAD..origin/main")
+    if count is None or count.returncode != 0:
+        return "could not reach origin, and no earlier fetch to compare with" if not reached and (R.REPO / ".git").exists() else ""
+    behind = int(count.stdout.strip())
+    if not reached:
+        return f"could not reach origin, {behind} behind origin/main at the last fetch"
+    if not behind:
+        return "up to date with origin/main"
+    return (f"{behind} commit{'' if behind == 1 else 's'} behind origin/main "
+            f"(run: git -C {short(R.REPO)} pull --ff-only && coronation install)")
+
+
+def installed_repo() -> Path:
+    """The majesty checkout the coronation command in ~/.local/bin belongs to, this clone when there is none."""
+    link = bin_dir() / "coronation"
+    return link_target(link).parent.parent if link.is_symlink() else R.REPO
+
+
+def status(args) -> int:
+    installed = installed_repo()
+    if installed.resolve() != R.REPO.resolve() and (installed / "scripts" / "coronation").is_file() \
+            and not os.environ.get("CORONATION_FROM"):
+        # Checked against this clone, every link into the install would read as a conflict.
+        print(f"this clone is not the installed one, so this is the status of {short(installed)}", flush=True)
+        env = dict(os.environ, CORONATION_FROM=str(R.REPO))
+        return subprocess.run([str(installed / "scripts" / "coronation"), "status"], env=env).returncode
+    skills = R.repo_skills()
+    problems = 0
+    for realm, folder in R.realms().items():
+        ok, missing, foreign, stale = [], [], [], []
+        for name, src in skills.items():
+            link = folder / name
+            if is_ours(link, src):
+                ok.append(name)
+            elif link.is_symlink() or link.exists():
+                foreign.append(name)
+            else:
+                missing.append(name)
+        if folder.is_dir():
+            stale = [e.name for e in folder.iterdir()
+                     if e.is_symlink() and points_into(e, R.SKILLS) and e.name not in skills]
+        print(f"{realm:7} {short(folder)}: {len(ok)}/{len(skills)} linked")
+        for label, items in (("missing", missing), ("conflict", foreign), ("stale", stale)):
+            if items:
+                problems += len(items)
+                print(f"  {label}: {', '.join(sorted(items))}")
+    outside = links_outside_realms()
+    if outside:
+        problems += len(outside)
+        print("links outside the realms (run: coronation install):")
+        for p in outside:
+            print(f"  {short(p)}")
+    state = clone_state()
+    if state:
+        print(f"{'clone':7} {short(R.REPO)}: {state}")
+    bad_bins = [n for n in COMMANDS if not is_ours(bin_dir() / n, R.REPO / "scripts" / n)]
+    print(f"{'bin':7} {short(bin_dir())}: {len(COMMANDS) - len(bad_bins)}/{len(COMMANDS)} commands")
+    if bad_bins:
+        problems += len(bad_bins)
+        print(f"  missing: {', '.join(bad_bins)}")
+    for agent in present_agents():
+        st = hookconf.state(agent)
+        print(f"{'hooks':7} {agent:6} {short(hookconf.targets()[agent])}: {st}")
+        problems += st != "installed"
+    if "claude" in present_agents():
+        st = hookconf.attribution_state()
+        print(f"{'attrib':7} claude ~/.claude/settings.json: {st}")
+        problems += st != "off" and not R.attribution_allowed()
+    leftovers = legacy_leftovers()
+    if leftovers:
+        problems += len(leftovers)
+        print("legacy names still present (run: coronation retire-legacy):")
+        for p in leftovers:
+            print(f"  {short(p)}")
+    return 1 if problems else 0
+
+
+def uninstall(args) -> int:
+    removed = 0
+    for folder in R.all_skill_dirs():
+        if not folder.is_dir():
+            continue
+        for entry in sorted(folder.iterdir()):
+            if points_into(entry, R.SKILLS):
+                removed += 1
+                print(f"  - {short(entry)}")
+                if not args.dry_run:
+                    entry.unlink()
+    for name in COMMANDS + RETIRED_COMMANDS:
+        link = bin_dir() / name
+        if points_into(link, R.REPO):
+            removed += 1
+            print(f"  - {short(link)}")
+            if not args.dry_run:
+                link.unlink()
+    for agent in present_agents():
+        if hookconf.state(agent) in ("installed", "partial", "stale"):
+            print(f"  - hooks {agent}")
+            if not args.dry_run:
+                hookconf.uninstall(agent)
+    print(f"removed {removed} links{' (dry run)' if args.dry_run else ''}")
+    return 0
+
+
+def legacy_leftovers() -> list:
+    out = []
+    for old in R.legacy_names():
+        for d in R.all_skill_dirs():
+            p = d / old
+            if p.is_symlink() or p.exists():
+                out.append(p)
+    return out
+
+
+def retire_legacy(args) -> int:
+    """Remove old-name links; move old-name real folders to a dated backup."""
+    legacy = R.legacy_names()
+    skills = R.repo_skills()
+    missing = sorted({new for new in legacy.values() if new not in skills})
+    if missing:
+        print(f"refusing: renamed skills not in skills/: {', '.join(missing)}")
+        return 1
+    stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    backup = R.home() / ".local" / "share" / "majesty" / "retired" / stamp
+    # Links first: many old links point at the real folders moved below.
+    paths = legacy_leftovers()
+    links = [p for p in paths if p.is_symlink()]
+    dirs = [p for p in paths if not p.is_symlink()]
+    for p in links:
+        print(f"  unlink {short(p)} -> {short(link_target(p))}")
+        if not args.dry_run:
+            p.unlink()
+    for p in dirs:
+        dest = backup / short(p.parent).lstrip("~/").replace("/", "_") / p.name
+        print(f"  move   {short(p)} -> {short(dest)}")
+        if not args.dry_run:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(p), str(dest))
+    print(f"retired {len(links)} links and {len(dirs)} folders"
+          f"{' (dry run)' if args.dry_run else ''}")
+    return 0
+
+
+def ci_state(code: int, text: str) -> str:
+    """pass | fail | pending | none, from `gh pr checks`, whose piped output is name, tab, state. Unknown means fail."""
+    if "no checks reported" in text:
+        return "none"
+    states = {line.split("\t")[1] for line in text.splitlines() if "\t" in line}
+    if states & {"fail", "cancel"}:
+        return "fail"
+    if "pending" in states:
+        return "pending"
+    return "pass" if code == 0 and states else "fail"
+
+
+def billing_blocked(checks_text: str) -> bool:
+    """True when every failing check of `gh pr checks` is a GitHub Actions job that never started for billing."""
+    import re
+    failing = [line.split("\t") for line in checks_text.splitlines() if line.count("\t") >= 3 and
+               line.split("\t")[1] in ("fail", "cancel")]
+    if not failing:
+        return False
+    for row in failing:
+        m = re.search(r"github\.com/([^/]+/[^/]+)/actions/runs/\d+/job/(\d+)", row[3])
+        if not m:
+            return False
+        p = subprocess.run(["gh", "api", f"repos/{m.group(1)}/check-runs/{m.group(2)}/annotations",
+                            "--jq", ".[].message"], capture_output=True, text=True)
+        if p.returncode != 0 or not R.ci_never_started(p.stdout.splitlines()):
+            return False
+    return True
+
+
+def land(args) -> int:
+    def run(*cmd, cwd=None):
+        return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+
+    def stop(*lines) -> int:
+        print("\n".join(f"land: {line}" for line in lines))
+        return 1
+
+    def output(p) -> str:
+        return (p.stdout + p.stderr).strip()
+
+    top = run("git", "rev-parse", "--show-toplevel")
+    if top.returncode != 0:
+        return stop("not inside a git repository")
+    if not shutil.which("gh"):
+        return stop("gh is not installed")
+    here = Path(top.stdout.strip())
+    if run("git", "status", "--porcelain", cwd=here).stdout.strip():
+        return stop("uncommitted changes would not be in the PR, nothing merged")
+    pr = [args.pr] if args.pr else []
+    if not pr and run("git", "rev-parse", "HEAD", cwd=here).stdout != run("git", "rev-parse", "@{u}", cwd=here).stdout:
+        return stop("this branch has commits not pushed to its PR, nothing merged")
+    print("land: waiting for CI")
+    started = time.time()
+    while True:  # polled, because gh only gained --watch in later versions than some systems ship
+        checks = run("gh", "pr", "checks", *pr)
+        state = ci_state(checks.returncode, output(checks))
+        if state == "pass":
+            break
+        if state == "fail" and billing_blocked(output(checks)):
+            gate = run(str(Path(__file__).resolve().parent / "excalibur"), "check", cwd=here)
+            if gate.returncode != 0:
+                return stop("CI never started, because GitHub Actions billing is blocked on this account. Its checks "
+                            "say nothing about this change. Run `excalibur run` here, then land again, nothing merged")
+            print("land: CI never started (GitHub Actions billing), and the gate verified these exact files here, so "
+                  "that stands as the proof")
+            break
+        if state == "fail":
+            return stop(output(checks), "CI did not pass, nothing merged")
+        waited = time.time() - started
+        if state == "none" and waited >= args.ci_wait:
+            return stop("no CI checks reported, nothing merged")
+        if waited >= args.ci_timeout:
+            return stop(f"CI still running after {args.ci_timeout}s, nothing merged")
+        time.sleep(min(5, max(1, args.ci_wait)))
+    if not args.merge and R.repo_ownership(here) != "mine":
+        print("land: CI passed, PR left open for review. Nothing merged.")
+        return 0
+    merge = run("gh", "pr", "merge", *pr, "--merge")
+    if merge.returncode != 0:
+        return stop(output(merge), "merge refused")
+    print("land: merged")
+    installed = installed_repo()
+    steps = [(here, ["git", "switch", "-q", "main"]), (here, ["git", "pull", "-q", "--ff-only", "origin", "main"])]
+    if installed.resolve() != here.resolve():
+        steps.append((installed, ["git", "pull", "-q", "--ff-only", "origin", "main"]))
+    steps.append((here, [str(installed / "scripts" / "coronation"), "install"]))
+    for cwd, cmd in steps:
+        step = run(*cmd, cwd=cwd)
+        if step.returncode != 0:
+            return stop(output(step), f"merged, but `{' '.join(cmd)}` failed in {short(cwd)}, so the install is not updated")
+    gate = run(str(installed / "scripts" / "excalibur"), "run", cwd=here)
+    print(output(gate))
+    if gate.returncode != 0:
+        return stop("merged and installed, but the gate did not pass on main")
+    print(f"land: merged, {short(installed)} updated")
+    return 0
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="coronation", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("install", help="link skills into every realm")
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--realm", action="append", help="only this realm (repeatable)")
+    p.add_argument("--no-hooks", action="store_true", help="do not touch agent hook configs")
+    p.add_argument("--move", action="store_true", help="make this clone the installed one when another is")
+    p.set_defaults(fn=install)
+    p = sub.add_parser("land", help="wait for a PR's CI, then merge it if the repository is yours or --merge is given")
+    p.add_argument("--merge", action="store_true", help="merge even on a repository you do not own")
+    p.add_argument("pr", nargs="?", help="PR number (default: the current branch's PR)")
+    p.add_argument("--ci-wait", type=int, default=120, help="seconds to wait for CI to report any checks")
+    p.add_argument("--ci-timeout", type=int, default=1800, help="seconds to wait for CI to finish")
+    p.set_defaults(fn=land)
+    p = sub.add_parser("status", help="show what is linked; exit 1 on any problem")
+    p.set_defaults(fn=status)
+    p = sub.add_parser("uninstall", help="remove majesty's links")
+    p.add_argument("--dry-run", action="store_true")
+    p.set_defaults(fn=uninstall)
+    p = sub.add_parser("retire-legacy", help="remove skills still installed under their old names")
+    p.add_argument("--dry-run", action="store_true")
+    p.set_defaults(fn=retire_legacy)
+    args = ap.parse_args(argv)
+    return args.fn(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

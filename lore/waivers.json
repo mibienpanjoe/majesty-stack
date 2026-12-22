@@ -1,0 +1,22 @@
+{
+ "_doc": "Classes of the reasons agents give when they set a gate rule aside (waived) and of give-ups. A class two waivers share with no typed exception covering it is a proposal for one, or for a narrower trigger. covered_by names the decree exception that now decides the case from facts.",
+ "classes": [
+  {"id": "inherited", "title": "a failure that came from the base branch",
+   "patterns": ["fails only in", "from (develop|main|master)'s", "merged into this branch", "already (failing|broken) on"],
+   "covered_by": "excalibur.new-errors/inherited"},
+  {"id": "not-yours", "title": "files that differ only because the branch carries others' work",
+   "patterns": ["differ only because", "cut from origin", "no ui file edited"],
+   "covered_by": "excalibur.screen/not-yours"},
+  {"id": "elsewhere", "title": "a check whose script or tool is on another branch or not installed",
+   "patterns": ["only on the \\S+ branch", "not in this \\S+ branch", "tools? not installed"],
+   "covered_by": "excalibur.new-errors/elsewhere-only"},
+  {"id": "local-only", "title": "only files kept out of git changed",
+   "patterns": ["gitignored", "untracked", "scratch", "no tracked file changed", "no code changed"],
+   "covered_by": "excalibur.unverified/unchanged"},
+  {"id": "mid-edit", "title": "another agent is still editing the tree",
+   "patterns": ["subagent", "mid-edit", "still editing"], "covered_by": ""},
+  {"id": "cannot-reach", "title": "the screen cannot be reached here (sign-in, staging, a device, a limit)",
+   "patterns": ["sign[- ]?in", "signed out", "log ?in", "staging", "after deploy", "usage limit", "no device", "emulator"],
+   "covered_by": ""}
+ ]
+}

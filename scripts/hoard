@@ -1,0 +1,425 @@
+#!/usr/bin/env python3
+"""hoard: how often each skill is loaded, and what it costs.
+
+Reads local session transcripts:
+
+- Claude Code  ~/.claude/projects/*/*.jsonl                       (Skill tool, Read of a SKILL.md)
+- Codex        ~/.codex/sessions/**/*.jsonl                       (shell calls naming a SKILL.md)
+- Cursor       ~/.cursor/projects/*/agent-transcripts/**/*.jsonl  (Read of a SKILL.md)
+
+Each session becomes a timeline of skill reads, model calls and
+compactions. Per skill it reports:
+
+- loads: tool calls that opened the skill (old names count under their
+  majesty name, plugin prefixes like "plugin:" are dropped);
+- again: loads made while the same text was still in context, which is the
+  waste. The first load after a compaction is not one, since the text was
+  gone. LOOP marks a skill loaded again --loop times in one session. Many
+  loads in a session with many compactions are not a loop;
+- read tokens: bytes read / 4. A partial read (sed -n 'a,bp', Read with a
+  limit) counts only the share of lines it asked for;
+- resident tokens: bytes read / 4 x model calls made while that text was
+  in context, i.e. until the next compaction or the end of the session.
+  This is what a skill really costs: its text is re-sent on every call.
+
+The summary gives each agent's total input tokens and the share that was
+resident skill text. Cursor transcripts record neither token counts nor
+compactions, so Cursor gets loads and read tokens only.
+All token figures are estimates (4 bytes per token).
+
+  hoard [--since YYYY-MM-DD] [--agent claude|codex|cursor] [--top N] [--loop N] [--json]
+  hoard --gate [--since YYYY-MM-DD] [--agent NAME] [--json]
+  hoard --rules [--since YYYY-MM-DD] [--agent NAME] [--json]
+
+--rules reports each rule of scripts/decree.py from the same log: its episodes,
+how many settled, and the overrides that stood, were contradicted on the same
+files, are still pending or predate the log's objects. Precision is the share
+of judged episodes where the rule was right. A rule often wrong is a bug in
+the rule, to fix by narrowing it.
+
+--gate reports what the done-gate did in each project instead: how many times
+it ran and the minutes that took, blocks, times the agent gave up after the
+last block, and waivers with their reasons. Many runs or many minutes mean the
+gate is slow or runs more often than the work needs. Each waiver is a bug
+report about the gate or the project's setup. excalibur writes these events,
+so runs from before the log existed are not in it.
+"""
+import argparse
+import collections
+import datetime as dt
+import json
+import re
+import statistics
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import realms as R  # noqa: E402
+
+SKILL_PATH = re.compile(r"skills/([A-Za-z0-9_.:-]+)/SKILL\.md")
+
+# Timeline events: ("read", skill, lines_or_None, date) | ("call", input_tokens) | ("compact",)
+
+
+def mtime_date(f: Path) -> str:
+    return dt.datetime.fromtimestamp(f.stat().st_mtime).strftime("%Y-%m-%d")
+
+
+def lines_of(f: Path):
+    for line in open(f, errors="ignore"):
+        try:
+            yield json.loads(line)
+        except ValueError:
+            continue
+
+
+def claude_sessions(since: str):
+    for f in (R.home() / ".claude" / "projects").glob("*/*.jsonl"):
+        if mtime_date(f) < since:
+            continue
+        events, seen_ids = [], set()
+        for d in lines_of(f):
+            ts = (d.get("timestamp") or "")[:10]
+            if d.get("type") == "system" and d.get("subtype") == "compact_boundary":
+                events.append(("compact",))
+                continue
+            if d.get("type") != "assistant" or d.get("isSidechain") or ts < since:
+                continue
+            msg = d.get("message") or {}
+            mid = msg.get("id")
+            u = msg.get("usage")
+            if u and mid not in seen_ids:
+                seen_ids.add(mid)
+                events.append(("call", u.get("input_tokens", 0) + u.get("cache_read_input_tokens", 0)
+                               + u.get("cache_creation_input_tokens", 0)))
+            for c in msg.get("content") or []:
+                if not isinstance(c, dict) or c.get("type") != "tool_use":
+                    continue
+                inp = c.get("input") or {}
+                if c.get("name") == "Skill" and inp.get("skill"):
+                    events.append(("read", str(inp["skill"]), None, ts))
+                elif c.get("name") == "Read":
+                    m = SKILL_PATH.search(str(inp.get("file_path", "")))
+                    if m:
+                        limit = inp.get("limit")
+                        events.append(("read", m.group(1), int(limit) if limit else None, ts))
+        if events:
+            yield "claude", str(f), events
+
+
+def sed_lines(blob: str, name: str):
+    """Lines read by `sed -n 'a,bp' .../<name>/SKILL.md` calls, or None for a whole-file read."""
+    ranges = re.findall(r"sed -n '?(\d+),(\d+)p'?\s+\S*skills/" + re.escape(name) + r"/SKILL\.md", blob)
+    if not ranges:
+        return None
+    return sum(int(b) - int(a) + 1 for a, b in ranges)
+
+
+def codex_sessions(since: str):
+    for f in (R.home() / ".codex" / "sessions").rglob("*.jsonl"):
+        if mtime_date(f) < since:
+            continue
+        events = []
+        for line in open(f, errors="ignore"):
+            if '"compacted"' not in line and '"token_count"' not in line and "SKILL.md" not in line:
+                continue
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            ts = (d.get("timestamp") or "")[:10]
+            if d.get("type") == "compacted":
+                events.append(("compact",))
+                continue
+            if ts < since:
+                continue
+            p = d.get("payload") or {}
+            if p.get("type") == "token_count":
+                last = (p.get("info") or {}).get("last_token_usage")
+                if last:
+                    events.append(("call", last.get("input_tokens", 0)))
+            elif p.get("type") in ("function_call", "custom_tool_call") and p.get("name") != "apply_patch":
+                blob = json.dumps(p.get("arguments") or p.get("input") or "")
+                for name in sorted(set(SKILL_PATH.findall(blob))):
+                    events.append(("read", name, sed_lines(blob, name), ts))
+        if events:
+            yield "codex", str(f), events
+
+
+def cursor_sessions(since: str):
+    for f in (R.home() / ".cursor" / "projects").glob("*/agent-transcripts/**/*.jsonl"):
+        ts = mtime_date(f)
+        if ts < since:
+            continue
+        events = []
+        for d in lines_of(f):
+            # Cursor transcripts carry no token counts and no compaction markers,
+            # so only reads are recorded: a resident figure would be invented.
+            if d.get("role") != "assistant":
+                continue
+            for c in (d.get("message") or {}).get("content") or []:
+                if isinstance(c, dict) and c.get("type") == "tool_use" and c.get("name") == "Read":
+                    inp = c.get("input") or {}
+                    m = SKILL_PATH.search(str(inp.get("path") or inp.get("file_path") or ""))
+                    if m:
+                        events.append(("read", m.group(1), None, ts))
+        if events:
+            yield "cursor", str(f), events
+
+
+SOURCES = {"claude": claude_sessions, "codex": codex_sessions, "cursor": cursor_sessions}
+
+
+def bare(name: str) -> str:
+    """'anthropic-skills:docx' -> 'docx', 'frontend-design:frontend-design' -> 'frontend-design'."""
+    return name.rsplit(":", 1)[-1]
+
+
+def plugin_skill_files() -> list:
+    try:
+        installed = json.loads((R.home() / ".claude" / "plugins" / "installed_plugins.json").read_text())
+    except (OSError, ValueError):
+        return []
+    files = []
+    for entries in (installed.get("plugins") or {}).values():
+        for e in entries:
+            files += list(Path(e.get("installPath", "/nonexistent")).glob("skills/*/SKILL.md"))
+    return files
+
+
+def all_skill_files() -> list:
+    files = [f for d in [R.SKILLS, *R.all_skill_dirs()] for f in d.glob("*/SKILL.md")]
+    files += list((R.home() / ".claude" / "skills" / "synced").glob("*/*/SKILL.md"))
+    return files + plugin_skill_files()
+
+
+def skill_sizes() -> dict:
+    """name -> (bytes, lines) of its SKILL.md, from the first file found."""
+    sizes = {}
+    for f in all_skill_files():
+        if f.parent.name in sizes:
+            continue
+        try:
+            data = f.read_bytes()
+        except OSError:
+            continue
+        sizes[f.parent.name] = (len(data), max(1, data.count(b"\n")))
+    return sizes
+
+
+def installed_skills() -> set:
+    legacy = R.legacy_names()
+    return {legacy.get(f.parent.name, f.parent.name) for f in all_skill_files() if f.is_file()}
+
+
+def collect(agents, since):
+    legacy = R.legacy_names()
+    sizes = skill_sizes()
+    loads = collections.defaultdict(collections.Counter)  # skill -> session -> loads
+    read_b = collections.defaultdict(collections.Counter)  # skill -> session -> bytes read
+    resident_b = collections.Counter()                     # skill -> bytes x calls
+    again = collections.defaultdict(collections.Counter)   # skill -> session -> loads while already in context
+    last = {}
+    per_agent = {a: {"sessions": 0, "sessions_loading_skills": 0, "input_tokens": 0, "resident_tokens": 0}
+                 for a in agents}
+    for agent in agents:
+        for session, events in ((s, e) for _, s, e in SOURCES[agent](since)):
+            per_agent[agent]["sessions"] += 1
+            in_context = []  # (skill, bytes) read since the last compaction
+            loaded_any = False
+            for ev in events:
+                if ev[0] == "compact":
+                    in_context = []
+                elif ev[0] == "call":
+                    per_agent[agent]["input_tokens"] += ev[1]
+                    for skill, b in in_context:
+                        resident_b[skill] += b
+                        per_agent[agent]["resident_tokens"] += b / 4
+                else:
+                    _, name, lines, ts = ev
+                    name = legacy.get(bare(name), bare(name))
+                    size, total = sizes.get(name, (0, 1))
+                    b = size * (min(1.0, lines / total) if lines else 1.0)
+                    loads[name][session] += 1
+                    again[name][session] += any(held == name for held, _ in in_context)
+                    read_b[name][session] += b
+                    in_context.append((name, b))
+                    loaded_any = True
+                    if ts > last.get(name, ""):
+                        last[name] = ts
+            per_agent[agent]["sessions_loading_skills"] += loaded_any
+    return loads, read_b, resident_b, last, per_agent, sizes, again
+
+
+def report(args) -> int:
+    since = args.since or (dt.date.today() - dt.timedelta(days=30)).isoformat()
+    agents = args.agent or list(SOURCES)
+    loads, read_b, resident_b, last, per_agent, sizes, again = collect(agents, since)
+    total_input = sum(a["input_tokens"] for a in per_agent.values())
+    rows = []
+    for name, by_session in loads.items():
+        size = sizes.get(name, (None, 0))[0]
+        rows.append({
+            "skill": name,
+            "sessions": len(by_session),
+            "loads": sum(by_session.values()),
+            "max_per_session": max(by_session.values()),
+            "last_used": last.get(name, ""),
+            "kb": round(size / 1024, 1) if size else None,
+            "read_tokens": round(sum(read_b[name].values()) / 4) if size else None,
+            "resident_tokens": round(resident_b[name] / 4) if size else None,
+            "again": sum(again[name].values()),
+            "resident_share": round(resident_b[name] / 4 / total_input, 4) if size and total_input else None,
+            "loop": max(again[name].values()) >= args.loop,
+        })
+    rows.sort(key=lambda r: (-(r["resident_tokens"] or 0), -r["sessions"], r["skill"]))
+    idle = sorted(installed_skills() - set(loads))
+    per_session_kb = collections.Counter()
+    for by_session in read_b.values():
+        for s, b in by_session.items():
+            per_session_kb[s] += b / 1024
+    for a in per_agent.values():
+        a["resident_tokens"] = round(a["resident_tokens"])
+        a["resident_share"] = round(a["resident_tokens"] / a["input_tokens"], 4) if a["input_tokens"] else None
+    summary = {"since": since, "agents": per_agent,
+               "median_kb_read_per_session": round(statistics.median(per_session_kb.values()), 1) if per_session_kb else 0}
+    if args.json:
+        print(json.dumps({"summary": summary, "skills": rows, "idle": idle}, indent=1))
+        return 0
+    print(f"since {since} · median skill text read per session: {summary['median_kb_read_per_session']} KB")
+    for a, v in per_agent.items():
+        share = ("n/a (no token counts)" if v["resident_share"] is None
+                 else f"{v['resident_share']:.1%} of {v['input_tokens']:,} input tokens")
+        print(f"  {a:6} {v['sessions_loading_skills']}/{v['sessions']} sessions load skills · "
+              f"resident skill text ~{v['resident_tokens']:,} tokens = {share}")
+    print(f"{'skill':32} {'sess':>4} {'loads':>5} {'again':>5} {'max':>4} {'last':>10} {'KB':>5} {'read~tok':>9} "
+          f"{'resident~tok':>13} {'of input':>8}")
+    for r in rows[: args.top]:
+        flag = "  LOOP" if r["loop"] else ""
+        kb = "?" if r["kb"] is None else r["kb"]
+        rd = "?" if r["read_tokens"] is None else f"{r['read_tokens']:,}"
+        rs = "?" if r["resident_tokens"] is None else f"{r['resident_tokens']:,}"
+        of = "?" if r["resident_share"] is None else f"{r['resident_share']:.1%}"
+        print(f"{r['skill'][:32]:32} {r['sessions']:>4} {r['loads']:>5} {r['again']:>5} {r['max_per_session']:>4} "
+              f"{r['last_used']:>10} {kb:>5} {rd:>9} {rs:>13} {of:>8}{flag}")
+    if len(rows) > args.top:
+        print(f"... {len(rows) - args.top} more (--top N)")
+    if idle:
+        print(f"idle (installed, no loads since {since}): {', '.join(idle)}")
+    return 0
+
+
+def throwaway(project: str) -> bool:
+    """Proof runs and benchmarks work in temporary folders, and they fail the gate on purpose."""
+    return project.startswith(("/tmp/", tempfile.gettempdir() + "/"))
+
+
+def gate_events(agents, since) -> list:
+    try:
+        lines = R.gate_log().read_text(errors="ignore").splitlines()
+    except OSError:
+        return []
+    events = []
+    for line in lines:
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if e.get("ts", "")[:10] >= since and (agents is None or e.get("agent") in agents) and not throwaway(e.get("project", "")):
+            events.append(e)
+    return events
+
+
+def rules_report(args) -> int:
+    """Each enforced rule's record from the gate log: episodes, how they ended and the share where it was right."""
+    import time
+    import decree as D
+    import hookconf
+    since = args.since or (dt.date.today() - dt.timedelta(days=30)).isoformat()
+    runs = D.episodes(gate_events(args.agent, since), time.time())
+    table = D.precision(runs)
+    if args.json:
+        print(json.dumps({"rules": table, "overrides": [r for r in runs if r["how"] in ("stood", "pending")]}, indent=1))
+        return 0
+    print(f"rules since {since}. An episode settled when the rule stopped firing, and an override stood when nothing "
+          f"later proved the same files")
+    print(f"{'rule':28} {'level':7} {'episodes':>8} {'fired':>5} {'settled':>7} {'contra':>6} {'stood':>5} "
+          f"{'pending':>7} {'unknown':>7} {'right':>6}")
+    for rule in D.RULES:
+        row = table.get(rule.id)
+        if not row:
+            continue
+        right = f"{row['precision']:.0%}" if row["precision"] is not None else "-"
+        print(f"{rule.id:28} {rule.level:7} {row['episodes']:>8} {row['fired']:>5} {row['settled']:>7} "
+              f"{row['contradicted']:>6} {row['stood']:>5} {row['pending']:>7} {row['unknown']:>7} {right:>6}")
+    quiet = [r.id for r in D.RULES if r.id not in table and r.surface != "gate"]
+    if quiet:
+        print(f"no firing logged: {', '.join(quiet)}")
+    for r in runs:
+        if r["how"] in ("stood", "pending"):
+            print(f"  {r['how']}: {r['rule']} in {r['project']}, {r['detail']}")
+    return 0
+
+
+def gate_report(args) -> int:
+    since = args.since or (dt.date.today() - dt.timedelta(days=30)).isoformat()
+    by_project = collections.defaultdict(list)
+    for e in gate_events(args.agent, since):
+        by_project[e["project"]].append(e)
+    rows = []
+    for project, events in by_project.items():
+        kinds = collections.Counter(e["event"] for e in events)
+        reasons = collections.Counter((e["event"], e["detail"]) for e in events if e["event"] in ("waived", "gave-up", "ended-unverified"))
+        runs = [e for e in events if e["event"] == "run"]
+        per_check = collections.defaultdict(list)
+        for e in runs:
+            for name, secs in (e.get("checks") or {}).items():
+                per_check[name].append(secs)
+        slowest = sorted(((name, statistics.median(times), len(times)) for name, times in per_check.items()),
+                         key=lambda c: -c[1])
+        rows.append({"project": project, "runs": len(runs), "failed_runs": sum(e["detail"] != "verified" for e in runs),
+                     "run_minutes": round(sum(e.get("seconds") or 0 for e in runs) / 60, 1), "unchanged": kinds["skip"],
+                     "block": kinds["block"], "gave_up": kinds["gave-up"], "waived": kinds["waived"],
+                     "ended_unverified": kinds["ended-unverified"],
+                     "last": max(e["ts"][:10] for e in events),
+                     "reasons": [{"event": k, "detail": d, "count": n} for (k, d), n in reasons.most_common()],
+                     "checks": [{"name": n, "median_seconds": round(m, 1), "runs": c} for n, m, c in slowest]})
+    rows.sort(key=lambda r: (-r["waived"] - r["gave_up"] - r["ended_unverified"], -r["block"], -r["run_minutes"], r["project"]))
+    if args.json:
+        print(json.dumps({"since": since, "projects": rows}, indent=1))
+        return 0
+    if not rows:
+        print(f"no gate events since {since}")
+        return 0
+    home = str(R.home())
+    print(f"{'project':40} {'runs':>5} {'failed':>6} {'min':>6} {'block':>5} {'gave up':>7} {'waived':>6} {'last':>10}")
+    for r in rows:
+        name = "~" + r["project"][len(home):] if r["project"].startswith(home + "/") else r["project"]
+        print(f"{name[-40:]:40} {r['runs']:>5} {r['failed_runs']:>6} {r['run_minutes']:>6} {r['block']:>5} {r['gave_up']:>7} "
+              f"{r['waived']:>6} {r['last']:>10}")
+        for reason in r["reasons"]:
+            times = f" (x{reason['count']})" if reason["count"] > 1 else ""
+            print(f"  {reason['event'].replace('-', ' ')}: {reason['detail']}{times}")
+        if r["checks"]:
+            print("  slowest checks (median): " + ", ".join(f"{c['name']} {c['median_seconds']:.0f}s"
+                                                         for c in r["checks"][:3]))
+    return 0
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="hoard", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--since", help="first day to count (default: 30 days ago)")
+    ap.add_argument("--agent", action="append", choices=list(SOURCES))
+    ap.add_argument("--top", type=int, default=20)
+    ap.add_argument("--loop", type=int, default=25, help="flag a skill loaded again this many times in one session while its text was still in context")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--gate", action="store_true", help="report the done-gate's blocks and waivers per project")
+    ap.add_argument("--rules", action="store_true", help="report each enforced rule's firings, overrides and precision")
+    args = ap.parse_args(argv)
+    return rules_report(args) if args.rules else gate_report(args) if args.gate else report(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

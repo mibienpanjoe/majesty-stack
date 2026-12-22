@@ -1,0 +1,2180 @@
+#!/usr/bin/env python3
+"""excalibur: the done-gate. Only the worthy pass.
+
+Runs the project's verify command and records evidence bound to the exact
+content of the working tree (tracked and untracked files, minus gitignored
+ones). Any later edit makes the evidence stale; a commit that changes no
+content does not, and neither does removing an untracked media, document,
+archive or log file (an image, a PDF) that no file in the project names.
+
+  excalibur run [--timeout SECONDS] [--force]
+                                      run the verify command, print failures only. Files that are already
+                                      verified are not checked again, unless --force
+  excalibur check                     verified | failed | stale | missing | waived; exit 0 only if verified
+  excalibur waive "<reason>"          record that verification is impossible right now (reported as NOT verified)
+  excalibur seen SHOT... [--phone]    record that the changed screens were looked at, with the screenshots taken
+                                      after the last edit. --phone says the shots are at phone size
+  excalibur seen --not "<reason>"     record that no screen could be opened here (reported as NOT looked at)
+  excalibur shot URL|FILE... [--width W ...]
+                                      take the screenshots with a headless browser (390 and 1280 px wide by
+                                      default), save them in .majesty/state/shots and record the look
+  excalibur hook <claude|codex|cursor> <session-start|stop|session-end>
+                                      agent hook: block finishing with unverified changes
+  excalibur cursor [cursor-agent args]
+                                      headless Cursor never fires stop, so this runs cursor-agent and, while
+                                      its changes are not verified, resumes the chat with the gate's message
+
+The verify command is, in order: .majesty/checks.json, .majesty/verify (an
+executable, or a file whose first non-comment line is a shell command),
+./verify, `make verify`, or the package.json "verify" script.
+
+With checks.json excalibur runs each check itself and compares failures with
+.majesty/baseline.json, the known debt recorded at setup. Known errors pass and
+only new ones block, whatever the tool. Output is compared without its numbers,
+so moved lines stay known. Debt only goes down, by itself, as errors get fixed.
+A check may list "paths" (patterns like never-commit). When the branch has
+changed files since it left the default branch, that check runs only if one of
+them matches. An empty change set, or --force, runs every check. A check with
+paths that passed is not run again while every file its paths match, tracked
+or untracked, has the content it passed with, under the same command, gate
+files, env files and installed dependencies (node_modules, .venv, venv, by the
+names and versions installed). A fix to one check then reruns only the checks
+it touched, and a worktree with nothing installed never reuses a pass.
+
+A passing run on a branch that adds five tests or more and removes none says
+so, since a suite that only grows is what makes a gate slow. squire reviews
+each new test against the ones already there.
+
+Passing checks say nothing about how a screen looks. When files that draw a
+screen changed (tsx, jsx, vue, svelte, astro, css, scss, sass, less, html, and
+for apps Android resources, storyboards, and Kotlin, Swift or Dart files that
+hold a Compose function, a SwiftUI or UIKit view or a Flutter widget), a
+passing run names them, and the stop hook blocks until `excalibur seen` records
+a screenshot newer than the last edit to them. The record is bound to the
+content of those files, so a later edit to one asks for a new look.
+
+A tree with an unresolved merge conflict never passes, whatever the checks
+say. That is a path git still lists as unmerged, or a file holding a full set
+of conflict markers, since a check rarely reads every file.
+
+The gate remembers the last trees that passed, in verified.json.
+Switching back to a branch, or undoing an edit, gives a tree that already
+passed, and that tree is verified without running the checks again, as long as
+the gate itself (checks, baseline, verify command) is unchanged. That memory,
+the passes of path-scoped checks, the failures recorded on clean commits and
+the checks' durations are kept in majesty/ inside git's common dir, so every
+worktree of the repository reuses what another one proved on the same files.
+
+A session that changed nothing itself is never asked for a run. When the tree
+has no edit of its own and every move of HEAD since the session started was a
+fast-forward, a checkout or a reset onto a commit a remote branch already
+holds (a pull of merged work), the changes came from elsewhere and the stop
+hook allows. While a run of the gate on the same files is still going, the
+stop hook waits for it, and says so without counting a block. A local merge or a
+commit is the session's own work and still needs the gate.
+
+Hooks do nothing unless the project has a .majesty/ folder. Evidence and
+session state live in .majesty/state/, which ignores itself in git.
+"""
+import argparse
+import importlib.machinery
+import importlib.util
+import datetime as dt
+import fnmatch
+import functools
+import hashlib
+import json
+import os
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from collections import Counter
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import realms as R  # noqa: E402
+
+MAX_BLOCKS = 3
+REMEMBERED = 20  # trees that passed, kept so a branch switch or an undone edit is not checked again
+TAIL_LINES = 40
+UNVERIFIABLE = 78  # the verify command could not check anything: a tool is missing, or no checks exist
+MISSING_TOOL = 127
+OWN_CHECK = "forge-check"  # majesty's own setup check, which does not count as a project check
+OWN_COMMAND = "forge check"
+CHECKS_LABEL = ".majesty/checks.json"
+ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+VOLATILE = re.compile(r"0x[0-9a-fA-F]+|\b[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\b"
+                      r"|\b(?=[0-9a-fA-F]*\d)[0-9a-fA-F]{7,}\b|\d+")  # numbers, addresses, UUIDs and hashes
+SIGNAL = re.compile(r"\b(errors?|fail(ed|ures?)?|fatal|warnings?|not ok|panicked)\b|[✖✗×]|\S+:#", re.I)
+GUTTER = re.compile(r"^(# )?\|")  # a compiler quoting source code, which changes whenever that code is edited
+TOOL_NOT_FOUND = re.compile(r"^\S*sh: (line )?(\d+: )?\S+: (command )?not found$|node_modules missing", re.I)
+TEST_CHECK = re.compile(r"(^|[-_])tests?($|[-_])", re.I)
+CANNOT_RUN = re.compile(r"could not compile|failed to compile|compilation failed|syntaxerror|importerror"
+                        r"|modulenotfounderror|cannot find module|err_module_not_found|during collection"
+                        r"|build failed|setup failed|suite failed to run", re.I)
+LOCAL_ON_OTHERS_REPOS = ["AGENTS.md", "CLAUDE.md", "GEMINI.md", ".majesty/", ".agents/", ".playwright-mcp/", ".worktrees/"]
+TEST_PATH = re.compile(r"(^|/)(tests?|__tests__|specs?)/|(^|/)test_[^/]*$|[._-](test|spec)\.[^/]+$")
+
+
+UI_PATH = re.compile(r"\.(tsx|jsx|vue|svelte|astro|css|scss|sass|less|html?)$", re.I)
+# App screens. Compose screens once shipped to a phone with only text-finding tests, because
+# no file above matched. Android resources and storyboards always draw. Kotlin, Swift and Dart files hold logic as
+# often as views, so their text decides.
+# Strings stay, since a longer label is what overflows. ids, integers, bools and attrs draw nothing.
+NATIVE_RES = re.compile(r"(^|/)res/(layout|drawable|mipmap|values|font|menu|navigation)[^/]*/"
+                        r"(?!(ids|integers|bools|attrs)\.xml$)[^/]+\.xml$|\.(storyboard|xib)$", re.I)
+NATIVE_CODE = re.compile(r"\.(kt|swift|dart)$")
+NATIVE_VIEW = re.compile(rb"@Composable\b|^import SwiftUI\b|:\s*UI(View|ViewController)\b"
+                         rb"|\bextends\s+(StatelessWidget|StatefulWidget|State<)|\bWidget\s+build\(", re.M)
+NATIVE_TEST = re.compile(r"(^|/)(androidTest|test(Debug|Release)?|testFixtures|screenshotTest|\w+Tests|integration_test)/"
+                         r"|Tests?\.(kt|swift)$|_test\.dart$")
+PHONE_WIDTH = 520  # CSS pixels. A screenshot this narrow was taken at phone size
+SEEN_SESSIONS = 5  # how many recent sessions `excalibur seen` covers
+
+
+
+def git(root, *args, binary=False):
+    p = subprocess.run(["git", "-C", str(root), *args], capture_output=True)
+    if p.returncode != 0:
+        return None
+    return p.stdout if binary else p.stdout.decode(errors="replace").strip()
+
+
+def git_root(cwd):
+    out = git(cwd, "rev-parse", "--show-toplevel")
+    return Path(out) if out else None
+
+
+def scratch_env(root: Path, tmp: str) -> dict:
+    """Git environment with a throwaway index and object store, reading the real objects as alternates.
+
+    Nothing is written to .git, so the result is the same where .git is
+    read-only (Codex's sandbox) as outside it, where the stop hook runs.
+    """
+    store = Path(tmp) / "objects"
+    store.mkdir()
+    env = dict(os.environ, GIT_INDEX_FILE=str(Path(tmp) / "index"), GIT_OBJECT_DIRECTORY=str(store))
+    objects = git(root, "rev-parse", "--git-path", "objects")
+    if objects:
+        env["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = str((root / objects).resolve())
+    return env
+
+
+def fingerprint(root: Path, put_back=None) -> str:
+    """Hash of the working tree's content: tracked and untracked files, minus gitignored ones.
+
+    Built as a git tree in a throwaway index, so a commit that changes no
+    content keeps the same fingerprint, and any edit changes it. put_back,
+    {path: git blob id}, adds files that are gone as they were.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        env = scratch_env(root, tmp)
+        run = lambda *a: subprocess.run(["git", "-C", str(root), *a], env=env, capture_output=True, text=True)
+        if git(root, "rev-parse", "--verify", "-q", "HEAD"):
+            run("read-tree", "HEAD")
+        run("add", "-A")
+        for path, blob in (put_back or {}).items():
+            run("update-index", "--add", "--info-only", "--cacheinfo", f"100644,{blob},{path}")
+        tree = run("write-tree", "--missing-ok") if put_back else run("write-tree")
+        if tree.returncode != 0:
+            return "unknown:" + hashlib.sha256(tree.stderr.encode()).hexdigest()
+        return tree.stdout.strip()
+
+
+def snapshot(root: Path):
+    """(tracked content tree, {untracked path: sha256}) to tell edits from new artifacts."""
+    with tempfile.TemporaryDirectory() as tmp:
+        env = scratch_env(root, tmp)
+        run = lambda *a: subprocess.run(["git", "-C", str(root), *a], env=env, capture_output=True, text=True)
+        if git(root, "rev-parse", "--verify", "-q", "HEAD"):
+            run("read-tree", "HEAD")
+        run("add", "-u")
+        tracked = run("write-tree").stdout.strip()
+    return tracked, untracked_files(root)
+
+
+def dirty_files(root: Path) -> dict:
+    """{path: sha256} of every uncommitted file, untracked or tracked and changed since HEAD. A deleted one reads
+    "missing". Lets a later look tell what a session changed from what was already there."""
+    found = untracked_files(root)
+    for name in (git(root, "diff", "--name-only", "-z", "HEAD", binary=True) or b"").split(b"\0"):
+        if name:
+            path = name.decode()
+            found[path] = file_sha(root / path) or "missing"
+    return found
+
+
+def untracked_files(root: Path) -> dict:
+    """{untracked path: sha256}, minus gitignored files."""
+    untracked = {}
+    for name in (git(root, "ls-files", "--others", "--exclude-standard", "-z", binary=True) or b"").split(b"\0"):
+        if name:
+            try:
+                untracked[name.decode()] = hashlib.sha256((root / name.decode()).read_bytes()).hexdigest()
+            except OSError:
+                untracked[name.decode()] = "unreadable"
+    return untracked
+
+
+def tests_changed(root: Path):
+    """[(path, lines removed)] for test files that lost lines since HEAD. Only added lines cannot weaken a test."""
+    out = git(root, "diff", "--numstat", "--no-renames", "-z", "HEAD", "--", binary=True) or b""
+    changed = []
+    for record in out.decode(errors="replace").split("\0"):
+        parts = record.split("\t", 2)
+        if len(parts) == 3 and parts[1].isdigit() and int(parts[1]) > 0 and TEST_PATH.search(parts[2]):
+            changed.append((parts[2], int(parts[1])))
+    return changed
+
+
+TEST_DEF = re.compile(r"^\s*(?:async\s+)?def\s+test|^\s*(?:it|test)(?:\.each\([^)]*\))?\s*\(\s*[\"'`]|^\s*@Test\b|"
+                      r"^\s*func\s+Test[A-Z_]|^\s*#\[test\]")
+GROWN_TESTS = 5    # new tests on a branch that removes none before the gate names them
+
+
+def tests_added(root: Path):
+    """(tests added, tests removed, the files that gained some) on this branch, untracked test files included."""
+    added, removed, files = 0, 0, set()
+    diff = subprocess.run(["git", "-C", str(root), "diff", "-U0", "--no-color", "--no-renames", gate_base(root), "--"],
+                          capture_output=True, text=True, errors="replace").stdout
+    old = new = ""  # a deleted file's new side is /dev/null, so its removed lines go by its old path
+    for line in diff.splitlines():
+        if line.startswith("--- "):
+            old = line[6:] if line.startswith("--- a/") else ""
+        elif line.startswith("+++ "):
+            new = line[6:] if line.startswith("+++ b/") else ""
+        elif line[:1] == "+" and new and TEST_PATH.search(new) and TEST_DEF.search(line[1:]):
+            added += 1
+            files.add(new)
+        elif line[:1] == "-" and old and TEST_PATH.search(old) and TEST_DEF.search(line[1:]):
+            removed += 1
+    for path in untracked_files(root):
+        if TEST_PATH.search(path):
+            try:
+                found = sum(1 for line in (root / path).read_text(errors="replace").splitlines() if TEST_DEF.search(line))
+            except OSError:
+                continue
+            if found:
+                added += found
+                files.add(path)
+    return added, removed, sorted(files)
+
+
+def tests_added_note(root: Path) -> str:
+    """A line when the branch adds tests and drops none, since a suite that only grows is what makes a gate slow."""
+    added, removed, files = tests_added(root)
+    if added - removed < GROWN_TESTS or removed:
+        return ""
+    shown = ", ".join(files[:3]) + (", ..." if len(files) > 3 else "")
+    return (f"excalibur: note, this branch adds {added} tests and removes none ({shown}). A case that changes only the "
+            f"inputs becomes a parameter of an existing test, and a test that walks the same path as another is not "
+            f"needed. Name in your report the existing test each new one could not join.")
+
+
+def conflicts(root: Path) -> list:
+    """Paths git still lists as unmerged, and files holding a full set of conflict markers (tracked or untracked)."""
+    unmerged = (git(root, "ls-files", "-u", "-z", binary=True) or b"").decode(errors="replace").split("\0")
+    found = {record.split("\t", 1)[1] for record in unmerged if "\t" in record}
+    out = git(root, "grep", "-I", "-l", "-z", "--untracked", "-E", "^<{7} ", "--", ".", binary=True) or b""
+    for name in out.decode(errors="replace").split("\0"):
+        if not name or name in found:
+            continue
+        try:
+            text = (root / name).read_text(errors="replace")
+        except OSError:
+            continue
+        if re.search(r"^>{7} ", text, re.M) and re.search(r"^={7}$", text, re.M):
+            found.add(name)
+    return sorted(found)
+
+
+def file_sha(path: Path):
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def is_screen(path: str, root=None) -> bool:
+    if TEST_PATH.search(path):
+        return False
+    if UI_PATH.search(path) or NATIVE_RES.search(path):
+        return True
+    if root is None or not NATIVE_CODE.search(path) or NATIVE_TEST.search(path):
+        return False
+    try:
+        return bool(NATIVE_VIEW.search((root / path).read_bytes()[:400_000]))
+    except OSError:
+        return False
+
+
+def is_native(path: str) -> bool:
+    """A screen of an app, which a browser cannot open."""
+    return bool(NATIVE_RES.search(path) or NATIVE_CODE.search(path))
+
+
+def ui_changed(root: Path, base=None, known=None) -> dict:
+    return changed_files(root, lambda path: is_screen(path, root), base, known)
+
+
+def changed_files(root: Path, wanted, base=None, known=None) -> dict:
+    """{path: sha256} of the files wanted() accepts that changed since base (a commit, HEAD when not given).
+
+    known holds the files that were already edited when the session started. One whose content is still the
+    same was not changed by this session.
+    """
+    names = git(root, "diff", "--name-only", "--no-renames", "-z", base or "HEAD", "--", binary=True)
+    if names is None and base:
+        names = git(root, "diff", "--name-only", "--no-renames", "-z", "HEAD", "--", binary=True)
+    names = (names or b"") + b"\0" + (git(root, "ls-files", "--others", "--exclude-standard", "-z", binary=True) or b"")
+    changed = {}
+    for name in sorted(set(names.decode(errors="replace").split("\0"))):
+        if name and wanted(name):
+            sha = file_sha(root / name)
+            if sha and (known or {}).get(name) != sha:
+                changed[name] = sha
+    return changed
+
+
+def load_seen(root: Path) -> dict:
+    # Read without creating anything, like load_evidence.
+    try:
+        seen = json.loads((root / ".majesty" / "state" / "seen.json").read_text())
+        return seen if isinstance(seen, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+BASE_REFS = ("origin/HEAD", "origin/main", "origin/develop", "origin/master")
+
+
+def brought_from_base(root: Path, changed: dict) -> dict:
+    """changed minus the files whose content is exactly what a remote default branch holds at that path. Those came
+    in with a merge or a rebase of other people's work, and this session did not write them. With no such branch
+    nothing is taken out, so the rule stays as strict as before."""
+    if not changed:
+        return changed
+    branch = git(root, "rev-parse", "--abbrev-ref", "HEAD") or ""
+    # origin/HEAD names the default branch, so on that branch it is the branch's own remote and proves nothing.
+    refs = [ref for ref in BASE_REFS if git(root, "rev-parse", "-q", "--verify", ref)
+            and (git(root, "rev-parse", "--abbrev-ref", ref) or ref) != f"origin/{branch}"]
+    if not refs:
+        return changed
+    p = subprocess.run(["git", "-C", str(root), "hash-object", "--stdin-paths"], input="\n".join(changed) + "\n",
+                       capture_output=True, text=True, errors="replace")
+    blobs = p.stdout.split()
+    if p.returncode != 0 or len(blobs) != len(changed):
+        return changed
+    theirs = set()
+    for ref in refs:
+        listed = git(root, "ls-tree", "-r", "-z", ref, "--", *changed, binary=True) or b""
+        for record in listed.decode(errors="replace").split("\0"):
+            meta, _, path = record.partition("\t")
+            if path and len(meta.split()) == 3:
+                theirs.add((path, meta.split()[2]))
+    return {path: sha for (path, sha), blob in zip(changed.items(), blobs) if (path, blob) not in theirs}
+
+
+def unseen(root: Path, base=None, known=None) -> tuple:
+    """(changed screen files nobody looked at, the reason given for the ones that could not be looked at)."""
+    return unproven(brought_from_base(root, ui_changed(root, base, known)), load_seen(root))
+
+
+def unproven(changed: dict, seen: dict) -> tuple:
+    if not changed:
+        return [], ""
+    looked, skipped = seen.get("files") or {}, seen.get("not") or {}
+    missing = [path for path, sha in changed.items() if looked.get(path) != sha and skipped.get(path) != sha]
+    waived = any(looked.get(path) != sha and skipped.get(path) == sha for path, sha in changed.items())
+    return missing, (seen.get("reason") or "no reason given") if waived and not missing else ""
+
+
+NATIVE_HOW = ("An app screen needs a picture of it drawn, and a test that finds its text is not a look. Render it "
+              "with a screenshot test (Roborazzi or Paparazzi for Compose, a golden test for Flutter, a snapshot "
+              "test for SwiftUI), which needs no emulator, or capture the running app (`adb exec-out screencap -p "
+              "> shot.png`, `xcrun simctl io booted screenshot shot.png`). Save the images outside the project "
+              "folder or in an ignored one, read each one, fix what looks wrong and run `excalibur seen SHOT...`.")
+
+
+def unseen_message(missing) -> str:
+    shown = ", ".join(missing[:4]) + (", ..." if len(missing) > 4 else "")
+    web = [path for path in missing if not is_native(path)]
+    how = (f"Run `excalibur shot URL` with the page that shows them (a running dev server, or the HTML file itself). "
+           f"It takes the screenshots at phone and desktop width and records them. Read each one and fix what looks "
+           f"wrong. With your own browser tool instead, take them outside the project folder and run "
+           f"`excalibur seen SHOT...`. ") if web else ""
+    native = NATIVE_HOW + " " if len(web) < len(missing) else ""
+    return (f"nobody looked at the screen. {len(missing)} file(s) that draw it changed ({shown}). {how}{native}"
+            f"If no screen can be opened here, run `excalibur seen --not \"<reason>\"` and tell the user the screen "
+            f"was NOT looked at.")
+
+
+def unseen_note(root: Path):
+    missing, reason = unseen(root)
+    if missing:
+        return "excalibur: note, " + unseen_message(missing)
+    return f"excalibur: note, the changed screens were NOT looked at ({reason}). Say so in your report." if reason else None
+
+
+def image_width(path: Path):
+    """Width in pixels of a PNG, GIF, JPEG or WebP file. None when it is not one of them, 0 when the width is unknown."""
+    try:
+        data = path.read_bytes()[:262144]
+    except OSError:
+        return None
+    if data[:8] == b"\x89PNG\r\n\x1a\n" and len(data) >= 24:
+        return int.from_bytes(data[16:20], "big")
+    if data[:6] in (b"GIF87a", b"GIF89a") and len(data) >= 10:
+        return int.from_bytes(data[6:8], "little")
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return 0
+    if data[:2] == b"\xff\xd8":
+        i = 2
+        while i + 9 < len(data) and data[i] == 0xFF:
+            marker, size = data[i + 1], int.from_bytes(data[i + 2:i + 4], "big")
+            if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+                return int.from_bytes(data[i + 7:i + 9], "big")
+            i += 2 + size
+        return 0
+    return None
+
+
+def exclude_local_files(root: Path) -> list:
+    """Add this user's setup files to .git/info/exclude, except any the project tracks. Returns what was added."""
+    path = Path(git(root, "rev-parse", "--git-path", "info/exclude"))
+    path = path if path.is_absolute() else root / path
+    text = path.read_text() if path.exists() else ""
+    added = [name for name in LOCAL_ON_OTHERS_REPOS if not git(root, "ls-files", name.rstrip("/")) and f"/{name}" not in text.split()]
+    if added:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        lead = "" if text.endswith("\n") or not text else "\n"
+        path.write_text(text + lead + "# majesty: not this user's repository\n" + "".join(f"/{name}\n" for name in added))
+    return added
+
+
+def report_kept_local(tool: str, added: list):
+    if added:
+        print(f"{tool}: {', '.join(added)} kept out of git, since this repository is not yours")
+
+
+def settle_ownership(root: Path) -> list:
+    """For a project set up earlier. Asked once, and only a confirmed answer counts, so being offline changes nothing."""
+    marker = state_dir(root) / "ownership-settled"
+    if marker.exists():
+        return []
+    ownership = R.repo_ownership(root)
+    if ownership == "unknown":
+        return []
+    marker.write_text(ownership + "\n")
+    return exclude_local_files(root) if ownership == "other" else []
+
+
+def state_dir(root: Path) -> Path:
+    d = root / ".majesty" / "state"
+    d.mkdir(parents=True, exist_ok=True)
+    ignore = d / ".gitignore"
+    if not ignore.exists():
+        ignore.write_text("*\n")
+    return d
+
+
+def tests_changed_note(edited_tests) -> str:
+    shown = ", ".join(f"{path} -{removed}" for path, removed in edited_tests[:5])
+    more = ", ..." if len(edited_tests) > 5 else ""
+    return f"excalibur: note, existing tests changed ({shown}{more}). Name each one and why in your report."
+
+
+def shared_names() -> set:
+    """State any worktree of the repository can reuse, since each entry is bound to file content, not to a folder."""
+    return {"verified.json", PASSES, FAILURES, "check-seconds.json"}
+
+
+@functools.lru_cache(maxsize=None)
+def shared_dir(root: Path):
+    """The folder every worktree of this repository shares, inside git's common dir, or None outside git."""
+    common = git(root, "rev-parse", "--git-common-dir")
+    return (root / common).resolve() / "majesty" if common else None
+
+
+def read_state(root: Path, name: str):
+    """A state file's content. A shared one merges this worktree's own copy under the common dir's when the shared
+    one is newer, so what was kept here before sharing, or while .git could not be written, still counts after
+    another worktree writes the shared file. A newer local copy is read alone. None when neither can be read."""
+    paths = [root / ".majesty" / "state" / name]
+    if name in shared_names() and shared_dir(root):
+        paths.append(shared_dir(root) / name)
+    copies = []
+    for path in paths:
+        try:
+            copies.append((path.stat().st_mtime, json.loads(path.read_text())))
+        except (OSError, ValueError):
+            pass
+    if len(copies) == 2 and copies[0][0] > copies[1][0]:
+        # written here because .git could not be written, from a read that merged the shared copy in, so it holds
+        # everything and its removals (a failed or flaky check) must not come back from the shared one
+        return copies[0][1]
+    copies = [data for _, data in sorted(copies, key=lambda c: c[0])]
+    if len(copies) < 2 or type(copies[0]) is not type(copies[1]) or not isinstance(copies[0], (dict, list)):
+        return copies[-1] if copies else None
+    if isinstance(copies[0], dict) and name == PASSES:  # a check's passes on other files hold in both copies
+        return merge_passes(copies[0], copies[1])
+    if isinstance(copies[0], dict):
+        return {**copies[0], **copies[1]}
+    return merge_lists(copies[0], copies[1])
+
+
+DROPPED = "~dropped"  # in check-passes.json, the passes a failure or a flaky result removed, and when
+
+
+def merge_passes(older: dict, newer: dict) -> dict:
+    """Both copies' passes for each check, minus any a removal in either copy came after. A removal written while
+    .git was read-only must not be undone by a pass another worktree kept in the shared copy."""
+    gone = merge_lists(passes_of(older, DROPPED), passes_of(newer, DROPPED))
+    merged = {DROPPED: gone} if gone else {}
+    for name in {**older, **newer}:
+        if name == DROPPED:
+            continue
+        merged[name] = [e for e in merge_lists(passes_of(older, name), passes_of(newer, name))
+                        if not any(dropped_by(t, name, e) for t in gone)]
+    return merged
+
+
+def dropped_by(tomb: dict, name: str, entry: dict) -> bool:
+    """A removal covers a pass of that check kept no later, every pass of it when flaky, else one on the same key."""
+    return (tomb.get("check") == name and str(entry.get("at", "")) <= str(tomb.get("at", ""))
+            and ("digest" not in tomb or same_key(entry, tomb)))
+
+
+def merge_lists(older: list, newer: list) -> list:
+    merged = {}
+    for entry in older + newer:  # newest last, as the memory is kept
+        key = json.dumps(entry, sort_keys=True)
+        merged.pop(key, None)
+        merged[key] = entry
+    return list(merged.values())
+
+
+def save_state(root: Path, name: str, text: str):
+    """Write a state file whole, so a reader in another worktree never sees half of it. A shared file goes to the
+    common dir, or to this worktree's state where .git cannot be written (Codex's sandbox)."""
+    shared = shared_dir(root) if name in shared_names() else None
+    if shared:
+        try:
+            shared.mkdir(parents=True, exist_ok=True)
+            tmp = shared / f".{name}.{os.getpid()}.tmp"
+            tmp.write_text(text)
+            os.replace(tmp, shared / name)
+        except OSError:
+            pass
+        else:  # every write starts from a read that merged it in, so the local copy is now in the shared one
+            (root / ".majesty" / "state" / name).unlink(missing_ok=True)
+            return
+    (state_dir(root) / name).write_text(text)
+
+
+def gate_digest(root: Path) -> str:
+    """What the gate runs. A project that keeps .majesty/ out of git has these files outside the fingerprint."""
+    h = hashlib.sha256()
+    for path in (root / ".majesty" / "checks.json", root / ".majesty" / "baseline.json", root / ".majesty" / "verify",
+                 root / "verify"):
+        try:
+            h.update(path.read_bytes())
+        except OSError:
+            pass
+        h.update(b"\0")
+    return h.hexdigest()[:16]
+
+
+def load_checks(root: Path):
+    """The list in .majesty/checks.json, or None when the project has no such file."""
+    try:
+        return json.loads((root / CHECKS_LABEL).read_text()).get("checks") or []
+    except (OSError, ValueError):
+        return None
+
+
+def mark_tried(root: Path, names):
+    """Drop the untried mark forge init left on checks that have now run once."""
+    path = root / CHECKS_LABEL
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return
+    marked = [c for c in data.get("checks") or [] if c.get("untried") and c.get("name") in names]
+    for check in marked:
+        del check["untried"]
+    if marked:
+        path.write_text(json.dumps(data, indent=1) + "\n")
+
+
+def load_baseline(root: Path) -> dict:
+    try:
+        return json.loads((root / ".majesty" / "baseline.json").read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def save_baseline(root: Path, baseline: dict):
+    path = root / ".majesty" / "baseline.json"
+    if baseline:
+        path.write_text(json.dumps(baseline, indent=1, sort_keys=True) + "\n")
+    else:
+        path.unlink(missing_ok=True)
+
+
+def normalize(root: Path, line: str) -> str:
+    """A line without what changes between runs: colours, absolute paths, line numbers, durations, random ids."""
+    return " ".join(VOLATILE.sub("#", ANSI.sub("", line).replace(str(root), ".")).split())
+
+
+def fingerprints(root: Path, lines, code) -> Counter:
+    """What a failing check reported, as a multiset, so one more copy of a known error counts as new."""
+    clean = [normalize(root, line) for line in lines]
+    signal_lines = [line for line in clean if SIGNAL.search(line) and not GUTTER.match(line)]
+    return Counter(signal_lines or clean or [f"(exit {code}, no output)"])
+
+
+def note_check(root: Path, pgid):
+    """Write the process group of the check now running into the run's marker."""
+    marker = state_dir(root) / "running.json"
+    run = load_state(root, "running.json")
+    if run.get("pid") == os.getpid():
+        run["check"] = pgid
+        marker.write_text(json.dumps(run))
+
+
+def group_alive(pgid) -> bool:
+    try:
+        os.killpg(int(pgid), 0)
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def stop_run(root: Path, run: dict, why: str):
+    """Stop another excalibur run and the check it started. A run ended with SIGTERM stops its own check; one killed
+    with SIGKILL cannot, so its check group is killed here."""
+    try:
+        os.kill(int(run["pid"]), signal.SIGTERM)
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    for _ in range(50):
+        if not live_pid(run.get("pid")):
+            break
+        time.sleep(0.2)
+    if run.get("check") and group_alive(run["check"]):
+        try:
+            os.killpg(int(run["check"]), signal.SIGKILL)
+        except OSError:
+            pass
+    print(f"excalibur: stopped {why}.", flush=True)
+
+
+def repo_lock(root: Path):
+    """The file every worktree of this repository shares, naming the gate run going on in any of them. Worktrees
+    share the machine, and often a test database or port, so their gates take turns."""
+    common = git(root, "rev-parse", "--git-common-dir")
+    if not common:
+        return None
+    path = Path(common) if Path(common).is_absolute() else root / common
+    return path / "majesty-gate.json"
+
+
+def run_elsewhere(root: Path):
+    """The live gate run in another worktree of this repository, or None."""
+    lock = repo_lock(root)
+    try:
+        run = json.loads(lock.read_text()) if lock else {}
+    except (OSError, ValueError):
+        return None
+    if not isinstance(run, dict) or run.get("pid") == os.getpid() or run.get("root") == str(root):
+        return None
+    return run if live_pid(run.get("pid")) else None
+
+
+def live_pid(pid) -> bool:
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def run_one(root: Path, command: str, env: dict, timeout: int):
+    """(exit code, output lines) of one check. Exit code None on timeout."""
+    if command == OWN_COMMAND:  # this install's forge, not whichever one is first on PATH
+        command = f"{shlex.quote(sys.executable)} {shlex.quote(str(Path(__file__).resolve().parent / 'forge'))} check"
+    full = dict(env, PATH=os.pathsep.join([f"{root}/.venv/bin", f"{root}/venv/bin", env.get("PATH", "")]))
+    p = subprocess.Popen(["sh", "-c", command], cwd=root, env=full, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT, text=True, errors="replace", start_new_session=True)
+    note_check(root, p.pid)
+    try:
+        out = p.communicate(timeout=timeout)[0]
+    except subprocess.TimeoutExpired:
+        os.killpg(p.pid, signal.SIGKILL)
+        p.communicate()
+        return None, [f"timed out after {timeout}s"]
+    except BaseException:  # Ctrl-C: the check has its own session, so it would keep running
+        os.killpg(p.pid, signal.SIGKILL)
+        p.communicate()
+        raise
+    return p.returncode, [line for line in out.splitlines() if line.strip()]
+
+
+def tool_missing(code, lines) -> bool:
+    """The check never started. pnpm and make turn exit 127 into a plain failure, so the words count too."""
+    return code == MISSING_TOOL or (code != 0 and any(TOOL_NOT_FOUND.search(line.strip()) for line in lines[-3:]))
+
+
+def count_lines(n: int) -> str:
+    return f"{n} line" if n == 1 else f"{n} lines"
+
+
+def killed(code) -> bool:
+    """The process died from a signal, so its output says nothing about what it would have found."""
+    return code is not None and (code < 0 or code >= 128)
+
+
+def cannot_run(name: str, lines) -> bool:
+    """Tests that never got to run protect nothing, so they must not pass as debt. A linter saying the same is normal."""
+    return bool(TEST_CHECK.search(name)) and any(CANNOT_RUN.search(line) for line in lines)
+
+
+def looks_reworded(total: int, gone: int, added: int) -> bool:
+    """Most known errors vanished and about as many appeared: a tool upgrade, not that many new mistakes."""
+    return total >= 4 and gone * 2 > total and gone <= added * 2 and added <= gone * 2
+
+
+def real_checks(checks) -> list:
+    return [c for c in checks if c["name"] != OWN_CHECK]
+
+
+SLOW_CHECK = 60  # seconds. A check this slow is not started once another check has failed
+ENV_SKIP = {".git", "node_modules", ".venv", "venv", "dist", "build", ".next", "target", "__pycache__", ".majesty"}
+ENV_SAMPLE = (".example", ".sample", ".template", ".dist", ".defaults")
+
+
+def gate_base(root: Path) -> str:
+    """Where this branch left the default branch, else HEAD. Used to decide which path-scoped checks matter."""
+    branch = git(root, "rev-parse", "--abbrev-ref", "HEAD")
+    for ref in (git(root, "rev-parse", "--abbrev-ref", "origin/HEAD"), "origin/main", "origin/master", "main", "master"):
+        if ref and ref != branch and git(root, "rev-parse", "-q", "--verify", ref):
+            base = git(root, "merge-base", "HEAD", ref)
+            if base:
+                return base
+    return "HEAD"
+
+
+def path_patterns(check) -> list:
+    """The path patterns a check cares about, or [] when it always runs."""
+    raw = check.get("paths") if isinstance(check, dict) else None
+    if not isinstance(raw, list):
+        return []
+    return [str(p).strip() for p in raw if str(p).strip()]
+
+
+def matches_paths(path: str, patterns: list) -> bool:
+    """True when path matches a pattern the same way never-commit does."""
+    name = path.rsplit("/", 1)[-1]
+    return any(
+        f"/{pat}" in f"/{path}" if pat.endswith("/") else fnmatch.fnmatch(path, pat) or fnmatch.fnmatch(name, pat)
+        for pat in patterns)
+
+
+def files_digest(root: Path, patterns: list):
+    """A digest of the content of every file a path-scoped check reads, tracked or untracked, or None when git
+    cannot tell. Two runs with the same digest gave that check the same files."""
+    listed = git_lines(root, "ls-files", "-z", "-c", "-o", "--exclude-standard")
+    if listed is None:
+        return None
+    paths = sorted({path for path in listed if matches_paths(path, patterns)})
+    present = [path for path in paths if (root / path).is_file()]
+    blobs = []
+    if present:
+        p = subprocess.run(["git", "-C", str(root), "hash-object", "--stdin-paths"], input="\n".join(present) + "\n",
+                           capture_output=True, text=True, errors="replace")
+        blobs = p.stdout.split()
+        if p.returncode != 0 or len(blobs) != len(present):
+            return None
+    content = dict(zip(present, blobs))
+    h = hashlib.sha256()
+    for path in paths:
+        h.update(f"{path}\0{content.get(path, 'gone')}\0".encode())
+    return h.hexdigest()
+
+
+def git_lines(root: Path, *args):
+    p = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, errors="replace")
+    return [x for x in p.stdout.split("\0") if x] if p.returncode == 0 else None
+
+
+PASSES = "check-passes.json"  # {check: [the digest of its files when it passed, and what it ran with]}
+PASSES_KEPT = 8  # per check. Worktrees share them, and each may hold other files for the same check
+
+
+def same_key(entry: dict, key: dict) -> bool:
+    """Same files, command, gate and env. Worktrees share the memory, and one with other env files or another
+    checks.json must neither reuse nor replace a pass recorded under different ones."""
+    return all(entry.get(k) == key.get(k) for k in ("digest", "command", "gate", "env"))
+
+
+def passes_of(passes: dict, name: str) -> list:
+    """The passes kept for a check, newest last. One from before several were kept is a lone dict."""
+    kept = passes.get(name)
+    kept = [kept] if isinstance(kept, dict) else kept if isinstance(kept, list) else []
+    return [e for e in kept if isinstance(e, dict)]
+GATE_FILES = (CHECKS_LABEL, ".majesty/baseline.json", ".majesty/verify")
+
+
+def changed_for_gate(root: Path) -> set:
+    """Every path that differs from where the branch left the default branch, including untracked files."""
+    return set(changed_files(root, lambda _path: True, gate_base(root)))
+
+
+def paths_to_filter(root: Path, force: bool = False):
+    """Changed paths that decide path-scoped checks, or None when every check must run.
+
+    An empty change set, --force, or an edit to the gate's own files (checks, baseline, verify)
+    runs every check. Otherwise a check with paths runs only when one of those paths changed.
+    """
+    if force:
+        return None
+    edited = changed_for_gate(root)
+    if not edited or any(path in GATE_FILES for path in edited):
+        return None
+    return edited
+
+
+def other_worktrees(root: Path) -> set:
+    """The other worktrees of this repository, such as .claude/worktrees/x inside the main checkout. Their env files
+    are theirs, and counting them would make the main checkout's env differ from every worktree's."""
+    listed = git(root, "worktree", "list", "--porcelain") or ""
+    paths = {line[len("worktree "):] for line in listed.splitlines() if line.startswith("worktree ")}
+    return {str(Path(p)) for p in paths} - {str(root)}
+
+
+def last_per_worktree(root: Path, entries: list, cap: int) -> list:
+    """The newest cap entries of each worktree, in order, so one busy worktree cannot push the others' out.
+    Worktrees removed since share one cap, so temporary ones do not pile up."""
+    live = other_worktrees(root) | {str(root)}
+    seen, kept = Counter(), []
+    for entry in reversed(entries):
+        tag = entry.get("worktree", "") if isinstance(entry, dict) else ""
+        tag = tag if tag in live else ""
+        seen[tag] += 1
+        if seen[tag] <= cap:
+            kept.append(entry)
+    return kept[::-1]
+
+
+def worktree_count(root: Path) -> int:
+    """The worktrees sharing the gate's memory. Its caps are per worktree, so one busy worktree cannot push the
+    passes of the others out."""
+    return len(other_worktrees(root)) + 1
+
+
+DEPS = {"node_modules", ".venv", "venv"}
+
+
+def installed(path: Path):
+    """A digest of what is installed in a node_modules or a virtualenv, from names and versions, never from times
+    or tool caches, so a reinstall of the same packages gives the same digest."""
+    if path.name == "node_modules":
+        for record in (".package-lock.json", ".yarn-state.yml", ".yarn-integrity", ".pnpm/lock.yaml"):
+            if (path / record).is_file():  # the package manager's own record of the tree it installed
+                return hashlib.sha256((path / record).read_bytes()).hexdigest()[:16]
+        if (path / ".pnpm").is_dir():  # one folder per package and version
+            return hashlib.sha256("\n".join(sorted(os.listdir(path / ".pnpm"))).encode()).hexdigest()[:16]
+        names = [package_version(p) for p in sorted(path.iterdir()) if not p.name.startswith(".")
+                 for p in (sorted(p.iterdir()) if p.name.startswith("@") and p.is_dir() else [p])]
+    else:
+        found = list(path.glob("lib/python*/site-packages/*.dist-info")) + list(path.glob("Lib/site-packages/*.dist-info"))
+        names = sorted(str(p.relative_to(path)) for p in found)
+    if not names:  # only a tool cache (.cache, .vite) or a venv with no packages: nothing is installed
+        return None
+    return hashlib.sha256("\n".join(names).encode()).hexdigest()[:16]
+
+
+def package_version(folder: Path) -> str:
+    """name@version of an installed package, from its package.json, for installs with no record of their own (bun)."""
+    try:
+        return f"{folder.name}@{json.loads((folder / 'package.json').read_text()).get('version', '')}"
+    except (OSError, ValueError, AttributeError):
+        return folder.name
+
+
+def env_files(root: Path) -> dict:
+    """{path: digest} of the .env files and installed dependencies up to three folders deep. Git ignores them, so
+    the fingerprint does not see them, yet the checks read them. A run only counts for the ones it ran with, so a
+    worktree with nothing installed never reuses the pass of one with its packages."""
+    found, others = {}, other_worktrees(root)
+    for folder, dirs, files in os.walk(root):
+        depth = len(Path(folder).relative_to(root).parts)
+        for d in dirs:
+            if d in DEPS and depth < 3:
+                try:
+                    digest = installed(Path(folder, d))
+                    if digest:
+                        found[str(Path(folder, d).relative_to(root))] = digest
+                except OSError:
+                    found[str(Path(folder, d).relative_to(root))] = "unreadable"
+        dirs[:] = [d for d in dirs if d not in ENV_SKIP and str(Path(folder, d)) not in others] if depth < 3 else []
+        for name in files:
+            if (name == ".env" or name.startswith(".env.")) and not name.endswith(ENV_SAMPLE):
+                path = Path(folder) / name
+                try:
+                    found[str(path.relative_to(root))] = hashlib.sha256(path.read_bytes()).hexdigest()[:16]
+                except OSError:
+                    found[str(path.relative_to(root))] = "unreadable"
+    return found
+
+
+def env_changed(recorded, root: Path) -> list:
+    """The env files that differ from the ones a run recorded. A run from before this was recorded says nothing."""
+    if not isinstance(recorded, dict):
+        return []
+    now = env_files(root)
+    return sorted(path for path in set(recorded) | set(now) if recorded.get(path) != now.get(path))
+
+
+def load_state(root: Path, name: str) -> dict:
+    data = read_state(root, name)
+    return data if isinstance(data, dict) else {}
+
+
+def live_run(root: Path):
+    """The marker of an `excalibur run` going on in this project in another process, or None."""
+    run = load_state(root, "running.json")
+    try:
+        if int(run["pid"]) == os.getpid():
+            return None
+        os.kill(int(run["pid"]), 0)
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return run
+
+
+FAILING_ID = re.compile(r"^(FAILED|ERROR)\s+\S*(::|\.py\b|\.[jt]sx?\b)|^\s*(✘|×|●)\s+\S")
+KEEP = ("FAILED: ", "SKIPPED: ", "  full output: ")
+
+
+def save_log(root: Path, name: str, lines) -> str:
+    """The whole output of a failed check, kept until the next run, so nobody reruns a suite to read one name."""
+    folder = state_dir(root) / "logs"
+    folder.mkdir(exist_ok=True)
+    path = folder / (re.sub(r"[^\w.-]+", "-", name).strip("-") + ".log")
+    path.write_text("\n".join(lines) + "\n")
+    return str(path.relative_to(root))
+
+
+def failure_report(root: Path, name: str, lines, shown, verdict: str) -> list:
+    """The lines to show for a failed check: the failing test names first, even when the end of the output does not
+    hold them, then its last lines, the verdict and where the whole output is."""
+    named = [line for line in lines if FAILING_ID.search(line) and line not in shown][:10]
+    return named + list(shown) + [verdict, f"  full output: {save_log(root, name, lines)}"]
+
+
+def elsewhere_only(root: Path, command: str):
+    """The repo script a check starts when it is absent here but exists on another branch, else None.
+
+    A check added on one branch reaches every branch through the local checks.json, so on the others its
+    script is not there yet. That says nothing about this change. A script gone from every branch still blocks.
+    """
+    try:
+        words = shlex.split(command.split("&&")[0])
+    except ValueError:
+        return None
+    words = [w for w in words if not re.match(r"^\w+=", w) and w != "env"]
+    if not words or "/" not in words[0] or words[0].startswith(("/", "~", "$")):
+        return None
+    path = os.path.normpath(words[0])
+    if (root / path).exists() or path.startswith(".."):
+        return None
+    refs = (git(root, "for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes") or "").split()
+    return path if any(git(root, "cat-file", "-e", f"{ref}:{path}") is not None for ref in refs) else None
+
+
+def debt_words(debt: list, inherited_from: list) -> str:
+    """The part of the result line that names failures this change did not cause."""
+    words = f", known debt in {', '.join(debt)}" if debt else ""
+    if inherited_from:
+        words += f", failing as on the branch's base in {', '.join(inherited_from)}"
+    return words
+
+
+FAILURES = "commit-failures.json"  # {commit:env: {check: fingerprints}} recorded by runs on a clean commit
+FAILURES_KEPT = 40
+
+
+def inherited(recorded, current: Counter) -> bool:
+    """True when every error of a failing check was recorded for the commit this branch starts from."""
+    return bool(recorded) and bool(current) and not (current - Counter(recorded))
+
+
+def base_failures(root: Path) -> tuple:
+    """(the commit this branch starts from, {check: fingerprints} the gate recorded there) or ("", {}). The default
+    branch itself, or a base nobody ran the gate on, has none, so nothing counts as inherited there."""
+    base = gate_base(root)
+    if not base or base == "HEAD":
+        return "", {}
+    kept, exact = load_state(root, FAILURES), failures_key(root, base)
+    _, here_env, here_deps, me = record_meta(exact)
+    found = kept.get(base) if isinstance(kept.get(base), dict) else {}  # from before records were keyed by env files
+    usable = []
+    for key, record in kept.items():
+        commit, env, deps, where = record_meta(key)
+        # a record counts where it ran with every .env file this checkout has, and with its installs too unless it
+        # is this worktree's own: an install it lacked made its errors (Cannot find module), or it was this
+        # checkout before an install
+        if (commit == base and key != exact and isinstance(record, dict) and here_env <= env
+                and (here_deps <= deps or where == me)):
+            usable.append((where == me, record))
+    for _, record in sorted(usable, key=lambda u: u[0]):  # this worktree's own records last, so they win
+        found = {**found, **record}
+    if isinstance(kept.get(exact), dict):
+        found = {**found, **kept[exact]}
+    return (base, found) if found else ("", {})
+
+
+def failures_key(root: Path, commit: str) -> str:
+    """A commit's record: the names of the .env files and of the install folders it ran with, and its worktree.
+    Names, not contents, so a branch that adds a variable or a package still inherits its base's errors."""
+    names = list(env_files(root))
+    env = ",".join(sorted(k for k in names if Path(k).name not in DEPS))
+    deps = ",".join(sorted(k for k in names if Path(k).name in DEPS))
+    return f"{commit}:{env}|{deps}|{root}"
+
+
+def record_meta(key: str) -> tuple:
+    """(commit, .env names, install folders, worktree) of a record's key."""
+    commit, _, rest = key.partition(":")
+    parts = rest.split("|") + ["", ""]
+    split = lambda text: set(filter(None, text.split(",")))
+    return commit, split(parts[0]), split(parts[1]), parts[2]
+
+
+def record_failures(root: Path, failures: dict, passed: dict):
+    """What failed on a clean commit, so a branch made from it can tell its own errors from the ones it inherited.
+    Every worktree shares the record, so a run changes only the checks it judged. A check missing its tool, timed
+    out, skipped or reused there keeps what another worktree recorded."""
+    head = git(root, "rev-parse", "HEAD")
+    if not head or fingerprint(root) != git(root, "rev-parse", "HEAD^{tree}"):
+        return
+    kept, key = load_state(root, FAILURES), failures_key(root, head)
+    record = kept.pop(key, None)
+    record = record if isinstance(record, dict) else {}
+    # a pass is an empty entry, so it overrides an error another checkout recorded for this commit
+    kept[key] = {**record, **{k: {} for k, ok in passed.items() if ok}, **failures}
+    save_state(root, FAILURES, json.dumps(dict(list(kept.items())[-FAILURES_KEPT * worktree_count(root):])))
+
+
+def run_checks(root: Path, checks, env: dict, timeout: int, force: bool = False) -> dict:
+    """Run each check and judge failures against the known debt. Nothing is written here."""
+    known = load_baseline(root)
+    result = {"code": 0, "output": "", "baseline": dict(known), "debt": [], "paid": [], "tried": [], "seconds": {},
+              "passed": {}, "reused": [], "fresh": {}, "dropped": [], "failures": {}, "inherited": []}
+    if not real_checks(checks):
+        return dict(result, code=UNVERIFIABLE, output=f"NOT VERIFIED: no checks yet, add one to {CHECKS_LABEL}")
+    out, failed, missing, blocked, clean, first = [], False, [], [], False, []
+    base, at_base = base_failures(root)
+    deadline = time.time() + timeout
+    took = load_state(root, "check-seconds.json")
+    edited = paths_to_filter(root, force)
+    passes = load_state(root, PASSES)
+    gate_now, env_now = gate_digest(root), env_files(root)
+    # forge check takes under a second. Run last, it failed six gates in three days on one project, after minutes of tests.
+    for check in sorted(checks, key=lambda c: c["name"] != OWN_CHECK):
+        name = check["name"]
+        untried = bool(check.get("untried")) and name not in known
+        last = took.get(name) if isinstance(took.get(name), (int, float)) else 0
+        if failed and last >= SLOW_CHECK:  # minutes of tests cannot change a verdict that is already "failed"
+            out.append(f"SKIPPED: {name} (a check failed before it, and {name} took {round(last)}s last time. "
+                       f"Fix the failure, then run the gate again)")
+            continue
+        patterns = path_patterns(check)
+        if edited is not None and patterns and not any(matches_paths(path, patterns) for path in edited):
+            out.append(f"SKIPPED: {name} (no changed file matches its paths)")
+            continue
+        absent = elsewhere_only(root, check["command"])
+        if absent:
+            out.append(f"SKIPPED: {name} ({absent} is on another branch, not this one)")
+            continue
+        digest = files_digest(root, patterns) if patterns else None
+        key = {"digest": digest, "command": check["command"], "gate": gate_now, "env": env_now}
+        kept = next((e for e in passes_of(passes, name) if same_key(e, key) and e.get("installs")), {})
+        if digest and not force and kept:
+            # path scoping already trusts a check's paths to hold its inputs. A pass on these same files still holds
+            out.append(f"SKIPPED: {name} (its files are the ones that passed at {kept.get('at')}, not run again)")
+            result["reused"].append(name)
+            clean = clean or name != OWN_CHECK
+            continue
+        started = time.time()
+        code, lines = run_one(root, check["command"], env, max(1, int(deadline - time.time())))
+        result["seconds"][name] = round(time.time() - started, 1)
+        env_now = env_files(root)  # a check that installs (npm ci) leaves the checks after it another install
+        if code is not None and not killed(code):
+            result["passed"][name] = code == 0
+        if code != 0:
+            result["dropped"].append((name, key))  # a pass on these files says nothing once they failed
+        if untried and code is not None and not killed(code) and not tool_missing(code, lines):
+            result["tried"].append(name)
+        if code == 0:
+            clean = clean or name != OWN_CHECK
+            if digest:
+                result["fresh"][name] = {"digest": digest, "command": check["command"]}
+            if name in known:
+                del result["baseline"][name]
+                result["paid"].append(name)
+        elif tool_missing(code, lines):
+            out += lines[-1:] + [f"MISSING: {name}"]
+            missing.append(name)
+        elif untried and code is not None and not killed(code):
+            # forge init left this check for the gate to try. Nobody can say whose errors these are, so they
+            # become known debt and this run proves nothing.
+            result["baseline"][name] = dict(fingerprints(root, lines, code))
+            first.append(f"{name} ({count_lines(sum(result['baseline'][name].values()))})")
+        elif code is None or killed(code):
+            out += failure_report(root, name, lines, lines[-30:],
+                                  f"FAILED: {name} ({'timed out' if code is None else f'exit {code}'})")
+            failed = True
+        elif name not in known and not inherited(at_base.get(name), fingerprints(root, lines, code)):
+            result["failures"][name] = dict(fingerprints(root, lines, code))
+            out += failure_report(root, name, lines, lines[-30:], f"FAILED: {name} (exit {code})")
+            failed = True
+        elif name not in known:
+            result["failures"][name] = dict(fingerprints(root, lines, code))
+            result["inherited"].append(name)
+            out.append(f"NOTE: {name} fails here with exactly the errors the gate recorded on {base[:10]}, where this "
+                       f"branch starts. They are not this change's, and fixing them is its own task.")
+        else:
+            current, old = fingerprints(root, lines, code), Counter(known[name])
+            result["failures"][name] = dict(current)
+            new = current - old
+            if new and inherited(at_base.get(name), current):
+                result["inherited"].append(name)
+                out.append(f"NOTE: {name}'s new errors are the ones the gate recorded on {base[:10]}, where this "
+                           f"branch starts. They are not this change's.")
+                new = Counter()
+            if new:
+                reworded = looks_reworded(sum(old.values()), sum((old - current).values()), sum(new.values()))
+                shown = [line for line in lines if normalize(root, line) in new]
+                if reworded:
+                    out.append(f"NOTE: most of {name}'s known errors changed wording at once, so its baseline looks "
+                               f"outdated, perhaps after a tool upgrade. Ask the user before running forge accept {name}.")
+                out += failure_report(root, name, lines, (shown or lines)[-(5 if reworded else 30):],
+                                      f"FAILED: {name} ({count_lines(sum(new.values()))} new, on top of its known debt)")
+                failed = True
+                continue
+            (blocked if cannot_run(name, lines) else result["debt"]).append(name)
+            if sum(current.values()) < sum(old.values()):
+                result["baseline"][name] = dict(current)
+                result["paid"].append(name)
+    if failed:
+        result["code"] = 1
+    elif first or missing or blocked or not (clean or result["inherited"]):  # a rule, not a pattern: known debt alone proves nothing about this change
+        result["code"] = UNVERIFIABLE
+        reasons = [f"{what} {' '.join(names)}" for what, names in (("first try recorded known debt, run again, for", first),
+                                                                   ("tools not installed for", missing),
+                                                                   ("tests cannot run for", blocked),
+                                                                   ("no check passed, only known debt in",
+                                                                    [] if clean else result["debt"])) if names]
+        out.append("NOT VERIFIED: " + "; ".join(reasons))
+    result["output"] = "\n".join(out)
+    return result
+
+
+def baseline_growth(root: Path) -> list:
+    """Checks whose known debt grew since the last gate run. It can only grow by hand or by forge accept."""
+    seen_path = state_dir(root) / "baseline-seen.json"
+    current = load_baseline(root)
+    try:
+        seen = json.loads(seen_path.read_text())
+    except (OSError, ValueError):
+        seen = None
+    seen_path.write_text(json.dumps(current))
+    if seen is None:
+        return []
+    return sorted(name for name, known in current.items() if Counter(known) - Counter(seen.get(name) or {}))
+
+
+def verify_command(root: Path):
+    if load_checks(root) is not None:
+        return [CHECKS_LABEL], CHECKS_LABEL
+    cfg = root / ".majesty" / "verify"
+    if cfg.is_file():
+        if os.access(cfg, os.X_OK):
+            return [str(cfg)], ".majesty/verify"
+        for line in cfg.read_text().splitlines():
+            line = line.strip()
+            if line and not line.startswith("#"):
+                return ["sh", "-c", line], line
+    if (root / "verify").is_file() and os.access(root / "verify", os.X_OK):
+        return [str(root / "verify")], "./verify"
+    mk = root / "Makefile"
+    if mk.is_file() and any(l.startswith("verify:") for l in mk.read_text(errors="ignore").splitlines()):
+        return ["make", "-s", "verify"], "make verify"
+    pkg = root / "package.json"
+    if pkg.is_file():
+        try:
+            if "verify" in (json.loads(pkg.read_text()).get("scripts") or {}):
+                runner = "pnpm" if (root / "pnpm-lock.yaml").exists() else "npm"
+                return [runner, "run", "-s", "verify"], f"{runner} run verify"
+        except ValueError:
+            pass
+    return None, None
+
+
+def is_set_up(root: Path) -> bool:
+    """Regent keeps session state in .majesty/state of any project with a todo file, which is not a setup."""
+    folder = root / ".majesty"
+    return folder.is_dir() and any(entry.name != "state" for entry in folder.iterdir())
+
+
+def no_checks(root: Path) -> bool:
+    checks = load_checks(root)
+    return checks is not None and not real_checks(checks)
+
+
+def load_evidence(root: Path):
+    # Read without creating anything: status is also called by read-only tools (regent).
+    try:
+        return json.loads((root / ".majesty" / "state" / "evidence.json").read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def load_verified(root: Path) -> list:
+    known = read_state(root, "verified.json")  # read only: status is also called by read-only tools (regent)
+    return known if isinstance(known, list) else []
+
+
+def remembered(root: Path, tree: str, label=None):
+    """The pass recorded for this exact tree under the current gate, or None."""
+    digest = gate_digest(root)
+    for entry in reversed(load_verified(root)):
+        # an entry from before installs were recorded says nothing about a worktree with nothing installed
+        if (isinstance(entry, dict) and entry.get("installs") and entry.get("fingerprint") == tree and entry.get("gate") == digest
+                and (label is None or entry.get("command") == label) and not env_changed(entry.get("env"), root)):
+            return entry
+    return None
+
+
+def remember(root: Path, evidence: dict):
+    same = lambda e: all(e.get(k) == evidence.get(k) for k in ("fingerprint", "command", "gate", "env"))
+    known = [e for e in load_verified(root) if isinstance(e, dict) and not same(e)]
+    known.append({**{k: evidence.get(k) for k in ("fingerprint", "command", "gate", "finished_at", "head", "debt",
+                                                  "tests_changed", "env") if k in evidence}, "worktree": str(root),
+                  "installs": 1})
+    save_state(root, "verified.json", json.dumps(last_per_worktree(root, known, REMEMBERED), indent=1))
+
+
+# Media, documents and archives: checks find code, tests and config by pattern, but read files like these only
+# by name, and pruned_only looks for the name.
+INERT = re.compile(r"\.(png|jpe?g|gif|webp|avif|bmp|tiff?|ico|heic|psd|mp4|mov|webm|mkv|avi|mp3|wav|ogg|flac|m4a|"
+                   r"pdf|docx?|xlsx?|pptx?|odt|zip|tar|gz|tgz|bz2|xz|7z|rar|log)$", re.I)
+
+
+def removable(root: Path) -> dict:
+    """{path: git blob id} of the untracked media, document, archive and log files, the ones pruned_only may excuse."""
+    paths = [path for path in untracked_files(root) if INERT.search(path.rsplit("/", 1)[-1]) and not TEST_PATH.search(path)]
+    if not paths:
+        return {}
+    p = subprocess.run(["git", "-C", str(root), "hash-object", "--stdin-paths"], input="\n".join(paths) + "\n",
+                       capture_output=True, text=True)
+    blobs = p.stdout.split()
+    return dict(zip(paths, blobs)) if p.returncode == 0 and len(blobs) == len(paths) else {}
+
+
+def pruned_only(root: Path, ev) -> list:
+    """The untracked files removed since a passing run, when that is the only change and no file names them. Else [].
+
+    Deleting a stray image copy or an old download changes the fingerprint, yet the checks cannot have read a
+    media file nothing refers to. The pass holds when the tree, with those files put back, is the one that passed,
+    so a commit in between changes nothing. Any edit, a removed file of another kind (code, config, tests, which
+    checks find by pattern), or one whose name appears in the project keeps the tree stale.
+    """
+    if not (isinstance(ev, dict) and ev.get("passed") and not ev.get("waived") and isinstance(ev.get("removable"), dict)
+            and ev.get("gate") == gate_digest(root) and not env_changed(ev.get("env"), root)):
+        return []
+    gone = {path: blob for path, blob in ev["removable"].items() if not (root / path).exists()}
+    if not gone:
+        return []
+    for path in gone:
+        if git(root, "grep", "-I", "-l", "-F", "--untracked", "-e", path.rsplit("/", 1)[-1], "--", "."):
+            return []
+    return sorted(gone) if fingerprint(root, put_back=gone) == ev.get("fingerprint") else []
+
+
+def status(root: Path):
+    """(state, detail) for the current tree."""
+    ev = load_evidence(root)
+    if not ev:
+        return "missing", "no excalibur run recorded"
+    tree = fingerprint(root)
+    fresh = ev.get("fingerprint") == tree
+    if not fresh:
+        entry = remembered(root, tree, ev.get("command"))
+        removed = [] if entry else pruned_only(root, ev)
+        if removed and not conflicts(root):
+            return "verified", (f"{ev.get('command')} passed at {ev.get('finished_at')}, and since then only "
+                                f"{len(removed)} untracked file(s) that no file names were removed ({', '.join(removed[:3])})")
+        if not entry:
+            return "stale", "files changed after the last run"
+        if conflicts(root):
+            return "failed", "unresolved merge conflict"
+        return "verified", f"{entry.get('command')} passed on these exact files at {entry.get('finished_at')}"
+    conflicted = conflicts(root)
+    if conflicted:  # evidence recorded before this check existed, or by hand, cannot cover a conflict
+        return "failed", f"unresolved merge conflict in {', '.join(conflicted[:3])}"
+    if ev.get("waived"):
+        return "waived", ev.get("reason", "")
+    moved = env_changed(ev.get("env"), root) if ev.get("passed") else []
+    recorded = ev.get("env") if isinstance(ev.get("env"), dict) else {}
+    nested = [w for w in map(Path, other_worktrees(root)) if root in w.parents]  # under this checkout only
+    inside = lambda k: any(root / k == w or w in (root / k).parents for w in nested)
+    if (moved and not ev.get("installs") and not any(Path(k).name in DEPS for k in recorded)
+            and all(Path(k).name in DEPS or inside(k) for k in moved)):
+        # a gate from before installs were recorded wrote this run: nothing changed, it only recorded less
+        return "stale", ("the last run was recorded by an older majesty, which did not record the installed "
+                         "dependencies. Run `excalibur run` once")
+    if moved:
+        return "stale", f"{', '.join(moved[:3])} changed after the last run, and the checks read it"
+    if ev.get("passed"):
+        return "verified", f"{ev.get('command')} passed at {ev.get('finished_at')}"
+    return "failed", f"{ev.get('command')} exited {ev.get('exit_code')}"
+
+
+def cmd_run(args) -> int:
+    root = git_root(Path.cwd()) or Path.cwd()
+    argv, label = verify_command(root)
+    if not argv:
+        print("excalibur: no verify command. Add .majesty/verify (run: forge init) or ./verify.")
+        return 2
+    if is_set_up(root) and git_root(root):
+        report_kept_local("excalibur", settle_ownership(root))
+    before = fingerprint(root)
+    ev = load_evidence(root)
+    entry = None
+    if not args.force and not (ev and ev.get("fingerprint") == before and not env_changed(ev.get("env"), root)):
+        entry = remembered(root, before, label)
+        if entry:  # a tree that already passed, such as a branch switched back to
+            ev = {"version": 1, "exit_code": 0, "passed": True, "waived": False, "tail": [], **entry}
+            (state_dir(root) / "evidence.json").write_text(json.dumps(ev, indent=1))
+        removed = [] if entry or not ev or ev.get("command") != label else pruned_only(root, ev)
+        if removed:
+            ev = {**ev, "fingerprint": before, "removable": removable(root)}
+            (state_dir(root) / "evidence.json").write_text(json.dumps(ev, indent=1))
+            print(f"excalibur: note, only {len(removed)} untracked file(s) that no file names were removed since the "
+                  f"last pass ({', '.join(removed[:3])}), so that pass still holds")
+    if (not args.force and ev and ev.get("passed") and not ev.get("waived") and ev.get("fingerprint") == before
+            and ev.get("command") == label and ev.get("gate") == gate_digest(root) and not conflicts(root)
+            and not env_changed(ev.get("env"), root)):
+        # The same files already passed the same command, and the stop hook trusts that evidence too.
+        log_event(root, caller(), "skip", "remembered" if entry else "unchanged")
+        edited_tests = tests_changed(root)
+        if edited_tests:
+            print(tests_changed_note(edited_tests))
+        note = unseen_note(root)
+        if note:
+            print(note)
+        when = (f"these exact files passed at {ev.get('finished_at')}" if entry
+                else f"unchanged since {ev.get('finished_at')}")
+        print(f"excalibur: verified{debt_words(ev.get('debt') or [], ev.get('inherited') or [])} ({label}, {when}, "
+              f"not run again)")
+        return 0
+    left = load_state(root, "running.json")
+    if left and not live_pid(left.get("pid")) and left.get("check") and group_alive(left["check"]):
+        stop_run(root, left, "the tests a killed run left behind")
+    other = live_run(root)
+    if other and other.get("fingerprint") != before:
+        # its files changed since it started, so its result will not count: waiting for it only wastes minutes
+        stop_run(root, other, f"a run started {round(time.time() - other.get('started', time.time()))}s ago on files "
+                              f"that have changed since")
+        other = None
+    if other:  # two runs at once fight for the machine: both get slow, and tests that share a port or a database fail
+        age = round(time.time() - other.get("started", time.time()))
+        print(f"excalibur: another run of the gate started {age}s ago in this project. Waiting for it, not running twice.",
+              flush=True)
+        waited = time.time()
+        while live_run(root) and time.time() - waited < args.timeout:
+            time.sleep(2)
+        if live_run(root):
+            print(f"excalibur: the other run is still going after {args.timeout}s. Wait for its result line.")
+            return 1
+        ev = load_evidence(root)
+        if (not args.force and ev and ev.get("fingerprint") == fingerprint(root) and not ev.get("passed")
+                and not ev.get("waived") and not env_changed(ev.get("env"), root)):
+            print("\n".join(ev.get("tail") or []))  # the same files just failed: running again proves nothing new
+            print(f"excalibur: FAILED ({label} exited {ev.get('exit_code')}, result of the run that just finished)")
+            return 1
+        return cmd_run(args)
+    elsewhere = run_elsewhere(root)
+    if elsewhere:
+        age = round(time.time() - elsewhere.get("started", time.time()))
+        print(f"excalibur: a gate run started {age}s ago in another worktree of this repository "
+              f"({elsewhere.get('root')}). Waiting for it, since the two would share the machine and the test "
+              f"services.", flush=True)
+        waited = time.time()
+        while run_elsewhere(root) and time.time() - waited < args.timeout:
+            time.sleep(2)
+        if run_elsewhere(root):
+            print(f"excalibur: the run in {elsewhere.get('root')} is still going after {args.timeout}s.")
+            return 1
+        return cmd_run(args)  # the files may have changed while it waited
+    snap_before = snapshot(root)
+    t0 = time.time()
+    marker = state_dir(root) / "running.json"
+    marker.write_text(json.dumps({"pid": os.getpid(), "fingerprint": before, "started": t0}))
+    lock = repo_lock(root)
+    if lock:
+        try:
+            lock.write_text(json.dumps({"pid": os.getpid(), "root": str(root), "started": t0}))
+        except OSError:
+            lock = None
+
+    def ended(signum, frame):
+        raise KeyboardInterrupt(f"signal {signum}")
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, ended)
+    try:
+        return finish_run(args, root, argv, label, before, snap_before, t0)
+    finally:
+        marker.unlink(missing_ok=True)
+        try:
+            if lock and json.loads(lock.read_text()).get("pid") == os.getpid():
+                lock.unlink()
+        except (OSError, ValueError):
+            pass
+
+
+def finish_run(args, root: Path, argv, label: str, before: str, snap_before, t0: float) -> int:
+    # Python trusts a .pyc whose source has the same size and mtime, so a same-size edit restored within a
+    # second (git stash, test, git stash pop) can run old code. The check always compiles what is on disk.
+    env_before, tree_started = env_files(root), before
+    with tempfile.TemporaryDirectory(prefix="excalibur-pycache-") as cache:
+        env = {**os.environ, "PYTHONPYCACHEPREFIX": cache}
+        gate = None
+        checks = load_checks(root)
+        conflicted = conflicts(root)
+        if conflicted:
+            shown = ", ".join(conflicted[:5]) + (", ..." if len(conflicted) > 5 else "")
+            code, output = 1, (f"excalibur: unresolved merge conflict in {len(conflicted)} file(s) ({shown}). Resolve "
+                               f"each one, remove the <<<<<<< ======= >>>>>>> lines, and run it again.")
+        elif checks is not None:
+            gate = run_checks(root, checks, env, args.timeout, force=args.force)
+            code, output = gate["code"], gate["output"]
+        else:
+            try:
+                p = subprocess.run(argv, cwd=root, env=env, capture_output=True,
+                                   text=True, errors="replace", timeout=args.timeout)
+                code, output = p.returncode, (p.stdout or "") + (p.stderr or "")
+            except subprocess.TimeoutExpired as e:
+                code, output = 124, f"timed out after {args.timeout}s\n{(e.stdout or b'')[-4000:]!r}"
+            if code not in (0, UNVERIFIABLE):
+                lines = [l for l in output.splitlines() if l.strip()]
+                shown = lines[-TAIL_LINES:]
+                named = [line for line in lines if FAILING_ID.search(line) and line not in shown][:10]
+                output = "\n".join(named + shown + [f"  full output: {save_log(root, 'verify', lines)}"])
+    duration = round(time.time() - t0, 1)
+    after = fingerprint(root)
+    created = []
+    if after != before:
+        tracked_after, untracked_after = snapshot(root)
+        tracked_before, untracked_before = snap_before
+        edits = tracked_after != tracked_before or any(
+            untracked_after.get(path) != digest for path, digest in untracked_before.items())
+        if not edits:  # the run only created new files (build artifacts): the sources it checked are unchanged
+            created = sorted(set(untracked_after) - set(untracked_before))
+            before = after
+    debt, paid, grown, inherited_from = [], [], [], []
+    if gate:
+        debt, paid = gate["debt"], gate["paid"]
+        inherited_from = gate["inherited"]
+        record_failures(root, gate["failures"], gate["passed"])
+        if code != 1 and after == before and (gate["baseline"] != load_baseline(root) or gate["tried"]):
+            save_baseline(root, gate["baseline"])  # the evidence covers the files as they end up
+            mark_tried(root, gate["tried"])
+            before = after = fingerprint(root)
+        grown = baseline_growth(root) if code == 0 else []
+    every = [l for l in output.splitlines() if l.strip()]
+    tail = every[-TAIL_LINES:]
+    # each verdict, log path and failing test name survives the cut
+    above = every[:-TAIL_LINES]
+    tail = [l for l in above if FAILING_ID.search(l)][:10] + [l for l in above if l.startswith(KEEP)] + tail
+    edited_tests = tests_changed(root)
+    evidence = {
+        "version": 1,
+        "command": label,
+        "exit_code": code,
+        "passed": code == 0,
+        "waived": False,
+        "finished_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "duration_s": duration,
+        "fingerprint": before,
+        "head": git(root, "rev-parse", "--short", "HEAD"),
+        "tail": [] if code == 0 else tail,
+        "tests_changed": [path for path, _ in edited_tests],
+        "debt": debt,
+        "inherited": inherited_from,
+        "gate": gate_digest(root),
+        "env": env_before,
+        "installs": 1,
+    }
+    env_after = env_files(root)
+    # an edited .env voids the run. An install a check made (npm ci, uv sync) does not, but no check can say which
+    # install it ran with, so nothing of this run is kept for reuse
+    env_moved = sorted(k for k in set(env_before) | set(env_after)
+                       if Path(k).name not in DEPS and env_before.get(k) != env_after.get(k))
+    deps_moved = any(env_before.get(k) != env_after.get(k) for k in set(env_before) | set(env_after)
+                     if Path(k).name in DEPS)
+    flaky = []
+    if gate:
+        took = load_state(root, "check-seconds.json")
+        took.update(gate["seconds"])
+        save_state(root, "check-seconds.json", json.dumps(took))
+        # the same files and the same env, a different answer: the check depends on something outside the project
+        seen = load_state(root, "check-outcomes.json")
+        same = seen.get("fingerprint") == tree_started and seen.get("env") == env_before and not env_moved
+        old = seen.get("passed") if same and isinstance(seen.get("passed"), dict) else {}
+        flaky = sorted(name for name, ok in gate["passed"].items() if name in old and old[name] != ok)
+        (state_dir(root) / "check-outcomes.json").write_text(json.dumps(
+            {"fingerprint": tree_started, "env": env_before, "passed": {**old, **gate["passed"]}}))
+        for name in flaky:
+            log_event(root, caller(), "flaky", name)
+        if gate["fresh"] or gate["dropped"] or flaky:
+            passes = load_state(root, PASSES)
+            now = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            for name, ran in gate["fresh"].items():
+                if name not in flaky and not env_moved and not deps_moved:
+                    entry = {**ran, "gate": evidence["gate"], "env": env_before, "at": now, "worktree": str(root),
+                             "installs": 1}
+                    others = [e for e in passes_of(passes, name) if not same_key(e, entry)]
+                    passes[name] = last_per_worktree(root, others + [entry], PASSES_KEPT)
+            gone = passes_of(passes, DROPPED)
+            for name in flaky:  # the same files gave another answer, so no pass of this check can be trusted
+                passes.pop(name, None)
+                gone.append({"check": name, "at": now})
+            for name, key in gate["dropped"]:
+                for env in ([key["env"], env_after] if deps_moved else [key["env"]]):  # an install the check made
+                    passes[name] = [e for e in passes_of(passes, name) if not same_key(e, {**key, "env": env})]
+                    gone.append({"check": name, **key, "env": env, "at": now})
+            if gone:
+                passes[DROPPED] = gone[-PASSES_KEPT * 4 * worktree_count(root):]
+            save_state(root, PASSES, json.dumps(passes, indent=1))
+    if code == UNVERIFIABLE:
+        reason = (tail[-1] if tail else "the verify command could not run").replace("NOT VERIFIED: ", "", 1)
+        evidence.update(waived=True, reason=reason)
+    if code == 0 and env_moved:
+        evidence.update(passed=False, exit_code=1)  # nobody can say which env the checks read
+    # an install the run created where none was (npm ci in a fresh worktree) is what every check after it ran on,
+    # so this worktree may count the run for it. One that changed an install some check had already run on is not
+    installed_now = deps_moved and all(k not in env_before for k in env_after
+                                 if Path(k).name in DEPS and env_before.get(k) != env_after.get(k)) \
+        and all(k in env_after for k in env_before if Path(k).name in DEPS)
+    if installed_now:
+        evidence["env"] = {**{k: v for k, v in env_before.items() if Path(k).name not in DEPS},
+                           **{k: v for k, v in env_after.items() if Path(k).name in DEPS}}
+    if code == 0 and after == before:
+        evidence["removable"] = removable(root)  # see pruned_only
+    (state_dir(root) / "evidence.json").write_text(json.dumps(evidence, indent=1))
+    if code == 0 and after == before and not env_moved and not deps_moved:
+        remember(root, evidence)
+    if code == 0 and installed_now:
+        print("excalibur: note, a check installed the dependencies, so this pass holds here but is not kept for "
+              "another tree or worktree.")
+    elif code == 0 and deps_moved:
+        print("excalibur: note, a check changed the installed dependencies after other checks ran on the old ones, "
+              "so this pass is not kept. Run the gate again to prove the new install.")
+    outcome = ("not-verified" if code == UNVERIFIABLE else
+               "failed" if code != 0 or after != before or env_moved else "verified")
+    if flaky:
+        print(f"excalibur: note, {', '.join(flaky)} gave a different result than in the last run, on the same files. A "
+              f"check that depends on the network, a model or the clock does not belong in the gate. Tell the user, "
+              f"and do not change a setting to make it pass.")
+    log_event(root, caller(), "run", outcome, seconds=duration, **({"checks": gate["seconds"]} if gate else {}))
+    skips = [l for l in (gate["output"] if gate else "").splitlines() if l.startswith("SKIPPED: ")]
+    if code == UNVERIFIABLE:
+        print("\n".join(tail[:-1] + [f"excalibur: NOT verified ({reason})"]))
+        return 1
+    if code != 0:
+        print("\n".join(tail))
+        print(f"excalibur: FAILED ({label} exited {code}, {duration}s)")
+        return 1
+    if after != before:
+        print(f"excalibur: passed, but {label} changed files while running; run it again")
+        return 1
+    if env_moved:
+        print(f"excalibur: passed, but {', '.join(env_moved[:3])} changed while the checks ran, so this run does not "
+              f"count. Leave the env files as the user set them and run it again.")
+        return 1
+    for line in skips:
+        print(line)
+    if created:
+        shown = ", ".join(created[:3]) + (", ..." if len(created) > 3 else "")
+        print(f"excalibur: note, {label} created {len(created)} untracked file(s) ({shown}). Consider gitignoring them.")
+    if edited_tests:
+        print(tests_changed_note(edited_tests))
+    if grown:
+        print(f"excalibur: note, known debt grew in {', '.join(grown)}. Say who accepted it and why in your report.")
+    if paid:
+        print(f"excalibur: note, known debt went down in {', '.join(paid)}")
+    for note in (unseen_note(root), tests_added_note(root)):
+        if note:
+            print(note)
+    print(f"excalibur: verified{debt_words(debt, inherited_from)} ({label}, {duration}s)")
+    return 0
+
+
+def cmd_check(args) -> int:
+    root = git_root(Path.cwd()) or Path.cwd()
+    state, detail = status(root)
+    print(f"excalibur: {state} ({detail})")
+    return 0 if state == "verified" else 1
+
+
+def cmd_waive(args) -> int:
+    root = git_root(Path.cwd()) or Path.cwd()
+    evidence = {
+        "version": 1, "command": None, "exit_code": None, "passed": False, "waived": True,
+        "reason": args.reason,
+        "finished_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "fingerprint": fingerprint(root), "head": git(root, "rev-parse", "--short", "HEAD"), "tail": [],
+    }
+    (state_dir(root) / "evidence.json").write_text(json.dumps(evidence, indent=1))
+    print(f"excalibur: waived, reported as NOT verified ({args.reason})")
+    return 0
+
+
+def session_bases(root: Path) -> list:
+    """(commit, files already edited) at the start of the most recent sessions, so a look covers what they committed."""
+    try:
+        files = sorted((root / ".majesty" / "state" / "sessions").glob("*.json"), key=lambda f: f.stat().st_mtime)
+    except OSError:
+        return []
+    bases = []
+    for f in files[-SEEN_SESSIONS:]:
+        try:
+            session = json.loads(f.read_text())
+        except (OSError, ValueError):
+            continue
+        if session.get("head"):
+            bases.append((session["head"], session.get("dirty_ui") or {}))
+    return bases
+
+
+SHOT_WIDTHS = (390, 1280)
+SHOT_HEIGHT = {390: 844}
+BROWSERS = ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "chrome",
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium")
+
+
+def find_browser():
+    """A Chrome or Chromium that can run headless: $EXCALIBUR_BROWSER, one on PATH, or Playwright's own."""
+    import shutil
+    wanted = os.environ.get("EXCALIBUR_BROWSER")
+    if wanted:
+        return shutil.which(wanted) or (wanted if Path(wanted).is_file() else None)
+    for name in BROWSERS:
+        found = shutil.which(name) or (name if name.startswith("/") and Path(name).is_file() else None)
+        if found:
+            return found
+    cache = Path.home() / ".cache" / "ms-playwright"
+    for pattern in ("chromium-*/chrome-linux*/chrome", "chromium_headless_shell-*/chrome-linux*/headless_shell",
+                    "chromium-*/chrome-mac*/Chromium.app/Contents/MacOS/Chromium"):
+        found = sorted(cache.glob(pattern))
+        if found:
+            return str(found[-1])
+    return None
+
+
+def cmd_shot(args) -> int:
+    root = git_root(Path.cwd()) or Path.cwd()
+    browser = find_browser()
+    if not browser:
+        print("excalibur: no headless Chrome or Chromium here. Set EXCALIBUR_BROWSER, or take the screenshots with "
+              "another tool and run `excalibur seen SHOT...`.")
+        return 1
+    folder = state_dir(root) / "shots"
+    folder.mkdir(exist_ok=True)
+    stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d-%H%M%S")
+    taken = []
+    for n, target in enumerate(args.targets, 1):
+        url = target if re.match(r"^[a-z][a-z0-9+.-]*://", target, re.I) else (Path.cwd() / target).resolve().as_uri()
+        if url.startswith("file:") and not Path(url[len("file://"):]).exists():
+            print(f"excalibur: {target} is neither a URL nor a file that exists")
+            return 1
+        for width in args.width or SHOT_WIDTHS:
+            out = folder / f"{stamp}-{n}-{width}.png"
+            with tempfile.TemporaryDirectory(prefix="excalibur-browser-") as profile:
+                command = [browser, "--headless=new", "--disable-gpu", "--hide-scrollbars", "--no-first-run",
+                           "--no-default-browser-check", f"--user-data-dir={profile}",
+                           f"--window-size={width},{SHOT_HEIGHT.get(width, 800)}", f"--screenshot={out}", url]
+                try:
+                    p = subprocess.run(command, capture_output=True, text=True, errors="replace", timeout=90)
+                except (OSError, subprocess.TimeoutExpired) as e:
+                    print(f"excalibur: the browser could not take {url} at {width} px ({e})")
+                    return 1
+            if not out.exists() or image_width(out) is None:
+                tail = [line for line in (p.stderr or "").splitlines() if line.strip()][-3:]
+                print(f"excalibur: the browser took no screenshot of {url} at {width} px" +
+                      ("\n" + "\n".join(tail) if tail else ""))
+                return 1
+            taken.append(str(out))
+    print("\n".join(f"excalibur: took {path}" for path in taken))
+    print("excalibur: read each screenshot now and fix what looks wrong. A later edit asks for new ones.")
+    return cmd_seen(argparse.Namespace(shots=taken, phone=False, reason=None))
+
+
+def cmd_seen(args) -> int:
+    root = git_root(Path.cwd()) or Path.cwd()
+    changed = ui_changed(root)
+    for head, dirty in session_bases(root):
+        changed.update(ui_changed(root, head, dirty))
+    if not changed:
+        print("excalibur: no file that draws a screen changed, so there is nothing to look at")
+        return 0
+    seen = load_seen(root)
+    now = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if args.reason is not None:
+        if not args.reason.strip() or args.shots:
+            print("excalibur: give a reason, and no screenshot, with --not")
+            return 2
+        seen.update({"not": {**(seen.get("not") or {}), **changed}, "reason": args.reason.strip(), "at": now})
+        (state_dir(root) / "seen.json").write_text(json.dumps(seen, indent=1))
+        print(f"excalibur: {len(changed)} changed screen file(s) recorded as NOT looked at ({args.reason.strip()})")
+        return 0
+    if not args.shots:
+        print("excalibur: name the screenshots you took, or use --not \"<reason>\"")
+        return 2
+    last_edit = max((root / path).stat().st_mtime for path in changed)
+    widths, digests, used = [], [], set(seen.get("used") or [])
+    for shot in args.shots:
+        path = Path(shot).expanduser()
+        width = image_width(path)
+        if width is None:
+            print(f"excalibur: {shot} is not a screenshot (a PNG, JPEG, WebP or GIF file that exists)")
+            return 1
+        if path.stat().st_mtime < last_edit:
+            newest = max(changed, key=lambda name: (root / name).stat().st_mtime)
+            print(f"excalibur: {shot} is older than the last edit to {newest}. It shows the screen before that edit. "
+                  f"Take it again.")
+            return 1
+        digest = file_sha(path)
+        if digest in used:
+            print(f"excalibur: {shot} was already recorded for an earlier look, so it shows the screen before the last "
+                  f"edit. Take a new one.")
+            return 1
+        widths.append(width)
+        digests.append(digest)
+    # A screenshot of an app is taken on the device it runs on, whatever its pixel width.
+    phone = args.phone or any(0 < w <= PHONE_WIDTH for w in widths) or all(is_native(path) for path in changed)
+    seen.update({"files": {**(seen.get("files") or {}), **changed}, "at": now,
+                 "shots": [str(Path(s).expanduser().resolve()) for s in args.shots], "phone": phone,
+                 "used": [d for d in (seen.get("used") or []) if d not in digests][-100:] + digests})
+    seen["not"] = {path: sha for path, sha in (seen.get("not") or {}).items() if changed.get(path) != sha}
+    (state_dir(root) / "seen.json").write_text(json.dumps(seen, indent=1))
+    sizes = ", ".join(f"{w} px wide" if w else "width unknown" for w in widths)
+    print(f"excalibur: seen ({len(changed)} changed screen file(s), {len(widths)} screenshot(s), {sizes})")
+    if not phone:
+        print(f"excalibur: note, no screenshot at phone size ({PHONE_WIDTH} px wide or less). If the user opens this on a "
+              f"phone, look at it at 390 px wide too and run `excalibur seen SHOT... --phone`.")
+    return 0
+
+
+def session_file(root: Path, payload: dict) -> Path:
+    sid = str(payload.get("session_id") or payload.get("conversation_id") or payload.get("conversationId") or "default")
+    safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in sid)[:80]
+    d = state_dir(root) / "sessions"
+    d.mkdir(exist_ok=True)
+    return d / f"{safe}.json"
+
+
+def tree_is_clean(root: Path) -> bool:
+    return not git(root, "status", "--porcelain", "--untracked-files=all")
+
+
+def emit(agent: str, kind: str, message: str = ""):
+    """kind: allow | warn | block. Prints the agent-specific hook output."""
+    if agent == "antigravity":
+        if kind == "block":
+            print(json.dumps({"decision": "continue", "reason": message}))
+        else:
+            if kind == "warn" and message:
+                print(message, file=sys.stderr)
+            print(json.dumps({"decision": "stop"}))
+    elif agent == "cursor":
+        print(json.dumps({"followup_message": message} if kind == "block" else {}))
+    elif kind == "block":
+        print(json.dumps({"decision": "block", "reason": message}))
+    elif kind == "warn" and agent == "claude":
+        print(json.dumps({"systemMessage": message}))
+    elif kind == "warn":
+        print(message, file=sys.stderr)
+
+
+def caller() -> str:
+    """The agent whose shell started this run, for the log. A person's terminal is "shell"."""
+    if os.environ.get("CLAUDECODE"):
+        return "claude"
+    if any(k.startswith("CODEX_") for k in os.environ):
+        return "codex"
+    if any(k.startswith("CURSOR_") for k in os.environ):
+        return "cursor"
+    if os.environ.get("ANTIGRAVITY_AGENT") or any(k.startswith("ANTIGRAVITY_") for k in os.environ):
+        return "antigravity"
+    return "shell"
+
+
+def log_event(root: Path, agent: str, event: str, detail: str, **extra):
+    """Add a line to the log hoard reads."""
+    R.log_event(root, agent, event, detail, **extra)
+
+
+def log_once(root: Path, agent: str, sf: Path, session: dict, event: str, detail: str, **extra):
+    """An agent can stop many times on the same unverified tree, and that is one event."""
+    key = f"{event}: {detail}"
+    if key not in session.setdefault("logged", []):
+        session["logged"].append(key)
+        sf.write_text(json.dumps(session))
+        log_event(root, agent, event, detail, **extra)
+
+
+def session_end(root: Path, agent: str, sf: Path) -> int:
+    """The session is over, so nothing can be blocked. An unverified ending is logged for hoard --gate and the brief."""
+    print("{}")
+    try:
+        session = json.loads(sf.read_text())
+    except (OSError, ValueError):
+        session = {"baseline": None, "blocks": 0}
+    baseline = session.get("baseline")
+    if ((fingerprint(root) == baseline) if baseline else tree_is_clean(root)) or brought_in_only(root, session):
+        return 0
+    state, detail = ("waived", "no checks yet") if no_checks(root) else status(root)
+    if state not in ("verified", "waived"):
+        log_once(root, agent, sf, session, "ended-unverified", f"{state}: {detail}")
+    return 0
+
+
+def cmd_hook(args) -> int:
+    raw = sys.stdin.read() if not sys.stdin.isatty() else ""
+    try:
+        payload = json.loads(raw) if raw.strip() else {}
+    except ValueError:
+        payload = {}
+    if R.second_hand_hook(args.agent, payload):
+        return 0
+    if args.agent == "antigravity" and args.event == "prompt" and payload.get("invocationNum", 0) != 0:
+        print("{}")
+        return 0
+    cwd = (payload.get("cwd") or (payload.get("workspace_roots") or [None])[0]
+           or (payload.get("workspacePaths") or [None])[0] or os.getcwd())
+    root = git_root(Path(cwd))
+    if not root or not is_set_up(root):
+        if args.event == "stop":
+            emit(args.agent, "allow")
+        elif args.agent == "antigravity":
+            print("{}")
+        return 0
+    sf = session_file(root, payload)
+    if args.event == "session-start":
+        settle_ownership(root)
+        # Agents fire session-start again after a compaction or a resume, with the
+        # same session id. Keep the first baseline, or the session's changes vanish.
+        if not sf.exists():
+            sf.write_text(json.dumps({"baseline": fingerprint(root), "blocks": 0,
+                                      "head": git(root, "rev-parse", "-q", "--verify", "HEAD"), "dirty_ui": ui_changed(root),
+                                      "dirty": dirty_files(root)}))
+        if args.agent == "antigravity":
+            print("{}")
+        return 0
+    if args.event == "prompt":
+        # What the files were when the user's message arrived. The stop hook compares against it, so a session
+        # is never sent to verify what another session, or the user, changed in the same folder.
+        try:
+            session = json.loads(sf.read_text())
+        except (OSError, ValueError):
+            session = {"baseline": fingerprint(root), "blocks": 0}
+        session["turn"] = {"fingerprint": fingerprint(root), "env": env_files(root)}
+        sf.write_text(json.dumps(session))
+        if args.agent == "cursor":
+            print(json.dumps({"continue": True}))
+        elif args.agent == "antigravity":
+            print("{}")
+        return 0
+    if args.agent == "cursor" and payload.get("status") not in (None, "completed"):
+        emit(args.agent, "allow")
+        return 0
+    if args.agent == "antigravity" and payload.get("terminationReason") not in (None, "", "NO_TOOL_CALL"):
+        emit(args.agent, "allow")
+        return 0
+    if args.event == "session-end":
+        if os.environ.get(WRAPPED):  # excalibur cursor checks this session itself once cursor-agent exits
+            print("{}")
+            return 0
+        return session_end(root, args.agent, sf)
+    kind, message = stop_verdict(root, args.agent, sf, payload)
+    emit(args.agent, kind, message)
+    return 0
+
+
+BROUGHT_IN = re.compile(r": Fast-forward$|^checkout: moving from |^reset: moving to ")
+
+
+def brought_in_only(root: Path, session: dict) -> bool:
+    """True when the tree holds no edit and every HEAD move since the session started brought in work made elsewhere.
+
+    A pull of merged work changes the files under a session, and that is no reason to run the checks again. The
+    reflog is read from now back to the last time HEAD stood where the session started, since only those moves
+    lead to the files now.
+    """
+    head = session.get("head")
+    if not head or not tree_is_clean(root):
+        return False
+    out = git(root, "log", "-g", "--format=%H%x09%gs", "-n", "500", "HEAD")
+    if out is None:
+        return False
+    for line in out.splitlines():
+        sha, _, subject = line.partition("\t")
+        if sha == head:
+            return True
+        if not BROUGHT_IN.search(subject) or not git(root, "for-each-ref", "--count=1", "--contains", sha,
+                                                         "refs/remotes"):
+            return False  # the session's own work, or a local branch nobody else holds
+    return False
+
+
+RUN_WAIT = 90  # seconds the stop hook waits for a run already going on the same files (hooks get 120)
+
+
+def running(root: Path, tree: str):
+    """Seconds since a live `excalibur run` on these exact files started, or None."""
+    try:
+        run = json.loads((root / ".majesty" / "state" / "running.json").read_text())
+        os.kill(int(run["pid"]), 0)
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return round(time.time() - run.get("started", time.time())) if run.get("fingerprint") == tree else None
+
+
+def stop_verdict(root: Path, agent: str, sf: Path, payload: dict = None) -> tuple:
+    """What the stop hook decides for this session: (allow | warn | block, message). Blocks are counted and logged.
+
+    A block leaves the session owing a verified result. While it owes, a new user message does not clear it, since
+    the message can be the block itself coming back as a prompt, or a plain reply."""
+    kind, message = judge_stop(root, agent, sf, payload)
+    try:
+        session = json.loads(sf.read_text())
+    except (OSError, ValueError):
+        return kind, message
+    if bool(session.get("owes")) != (kind == "block"):
+        session["owes"] = kind == "block"
+        sf.write_text(json.dumps(session))
+    return kind, message
+
+
+RESULT_LINE = re.compile(r"excalibur: (?:verified|NOT verified|FAILED)")
+LINE_BLOCKS = 2  # times a session is sent back for the result line before the user is told instead
+
+
+def final_message(root: Path, payload: dict):
+    """The agent's last message of this turn, or None when it cannot be read."""
+    if not payload:
+        return None
+    if payload.get("last_assistant_message"):
+        return str(payload["last_assistant_message"])
+    try:
+        path = Path(__file__).resolve().parent / "regent"
+        loader = importlib.machinery.SourceFileLoader("regent_for_excalibur", str(path))
+        regent = importlib.util.module_from_spec(importlib.util.spec_from_loader("regent_for_excalibur", loader))
+        loader.exec_module(regent)
+        transcript = payload.get("transcript_path") or regent.cursor_transcript(root, payload)
+        if not transcript or not Path(transcript).is_file():
+            return None
+        return regent.turns(Path(transcript))[1] or None
+    except Exception:  # a transcript format this reader does not know leaves the message unknown
+        return None
+
+
+def line_owed(root: Path, agent: str, sf: Path, session: dict, payload: dict, current: str) -> tuple:
+    """When files changed and the gate verified them, the last message carries the gate's result line, so the user
+    reads the verdict and not a paraphrase of it. (block, message) or (allow, "")."""
+    said = final_message(root, payload)
+    if said is None or RESULT_LINE.search(said) or said.rstrip().endswith("?"):
+        return "allow", ""
+    if session.get("blocks line", 0) >= LINE_BLOCKS:
+        log_once(root, agent, sf, session, "gave-up", "result line not given", rule="excalibur.line", object=current[:16],
+                 exception="max-blocks")
+        return "warn", "excalibur: verified, but the answer does not give the gate's result line"
+    session["blocks line"] = session.get("blocks line", 0) + 1
+    sf.write_text(json.dumps(session))
+    log_event(root, agent, "block", "result line not given", rule="excalibur.line", object=current[:16])
+    _, evidence_line = status(root)
+    return "block", (f"excalibur: the files changed and the gate verified them, but your answer does not give its "
+                     f"result line. End with the line `excalibur run` printed, word for word, starting with "
+                     f"\"excalibur: verified\" ({evidence_line}).")
+
+
+def judge_stop(root: Path, agent: str, sf: Path, payload: dict = None) -> tuple:
+    try:
+        session = json.loads(sf.read_text())
+    except (OSError, ValueError):
+        session = {"baseline": None, "blocks": 0}
+    current = fingerprint(root)
+    unchanged = current == session.get("baseline") if session.get("baseline") else tree_is_clean(root)
+    if unchanged or brought_in_only(root, session):
+        return "allow", ""
+    turn = session.get("turn")
+    if (isinstance(turn, dict) and turn.get("fingerprint") == current and not env_changed(turn.get("env"), root)
+            and not session.get("owes")):
+        # Nothing moved since the user's last message. What differs from the session's start was either dealt
+        # with in the turn that changed it, or was changed by someone else working in this folder.
+        return "allow", ""
+    if no_checks(root):
+        log_once(root, agent, sf, session, "waived", "no checks yet")
+        return "warn", f"excalibur: NOT verified (no checks in {CHECKS_LABEL} yet)"
+    waited = 0
+    while running(root, current) is not None and waited < RUN_WAIT:
+        time.sleep(2)
+        waited += 2
+    age = running(root, current)
+    if age is not None:  # not a block: the agent did what the gate asks, and the run is not over
+        return "block", (f"excalibur: a run of the gate on these files started {age}s ago and is still going. Wait for "
+                         f"its result line, then report it. Do not start another run.")
+    state, detail = status(root)
+    if state == "verified":
+        missing, reason = unseen(root, session.get("head"), session.get("dirty_ui"))
+        label, rule = "screen not looked at", "excalibur.screen"
+        if missing:
+            key = f"blocks {label}"  # its own budget, so blocks spent waiting for the checks leave it whole
+            if session.get(key, 0) >= MAX_BLOCKS:
+                log_once(root, agent, sf, session, "gave-up", label, rule=rule, object=current[:16], exception="max-blocks")
+                return "warn", f"excalibur: verified, but the changed screens were NOT looked at after {MAX_BLOCKS} attempts"
+            session[key] = session.get(key, 0) + 1
+            sf.write_text(json.dumps(session))
+            log_event(root, agent, "block", label, rule=rule, object=current[:16])
+            return "block", "excalibur: the checks pass, but " + unseen_message(missing)
+        if reason:
+            log_once(root, agent, sf, session, "waived", f"{label}: {reason}", rule=rule, object=current[:16], exception="waived")
+            return "warn", f"excalibur: verified, but the changed screens were NOT looked at ({reason})"
+        return line_owed(root, agent, sf, session, payload, current)
+    if state == "waived":
+        log_once(root, agent, sf, session, "waived", detail, rule="excalibur.unverified", object=current[:16], exception="waived")
+        return "warn", f"excalibur: NOT verified (waived: {detail})"
+    if session.get("blocks", 0) >= MAX_BLOCKS:
+        log_once(root, agent, sf, session, "gave-up", f"{state}: {detail}", rule="excalibur.unverified", object=current[:16],
+                 exception="max-blocks")
+        return "warn", f"excalibur: NOT verified after {MAX_BLOCKS} attempts ({state}: {detail})"
+    session["blocks"] = session.get("blocks", 0) + 1
+    sf.write_text(json.dumps(session))
+    log_event(root, agent, "block", f"{state}: {detail}", rule="excalibur.unverified", object=current[:16])
+    return "block", (f"excalibur: changes are not verified ({state}: {detail}). Run `excalibur run` and fix what it "
+                     f"reports before finishing. If verification is impossible here, run `excalibur waive \"<reason>\"` "
+                     f"and tell the user it is NOT verified.")
+
+
+# cursor-agent options carried over when a chat is resumed. The prompt and anything else are not.
+CURSOR_FLAGS = {"-p", "--print", "-f", "--force", "--trust", "--stream-partial-output"}
+CURSOR_VALUED = {"-m", "--model", "--workspace", "--output-format", "--api-key", "--mode"}
+WRAPPED = "EXCALIBUR_CURSOR_WRAPPED"
+
+
+def cursor_options(argv: list) -> tuple:
+    """(options to keep on resume, workspace or None, chat id given with --resume or None)."""
+    keep, workspace, chat, i = [], None, None, 0
+    while i < len(argv):
+        a = argv[i]
+        name, eq, val = a.partition("=")
+        if a in CURSOR_FLAGS:
+            keep.append(a)
+        elif name in CURSOR_VALUED | {"--resume"}:
+            if not eq and i + 1 < len(argv):
+                i += 1
+                val = argv[i]
+            if name == "--workspace":
+                workspace = val
+            if name == "--resume":
+                chat = val
+            else:
+                keep += [name, val]
+        i += 1
+    return keep, workspace, chat
+
+
+def cmd_cursor(args) -> int:
+    """Headless Cursor never fires stop, so this runs cursor-agent and does the stop hook's job after it exits."""
+    argv = args.argv[1:] if args.argv[:1] == ["--"] else args.argv
+    keep, workspace, chat = cursor_options(argv)
+    root = git_root(Path(workspace or os.getcwd()).resolve())
+    env = dict(os.environ, **{WRAPPED: "1"})
+    started = time.time()
+    code = subprocess.run(["cursor-agent", *argv], env=env).returncode
+    if not root or not is_set_up(root):
+        return code
+    sessions = state_dir(root) / "sessions"
+    for _ in range(MAX_BLOCKS + 1):
+        if chat:
+            sf = session_file(root, {"session_id": chat})
+        else:  # the session-start hook names its file after the chat id
+            fresh = sorted((f for f in sessions.glob("*.json") if f.stat().st_mtime >= started - 1),
+                           key=lambda f: f.stat().st_mtime) if sessions.is_dir() else []
+            if not fresh:
+                print("excalibur: no session from cursor-agent's session-start hook, so its work was not checked",
+                      file=sys.stderr)
+                return code
+            sf, chat = fresh[-1], fresh[-1].stem
+        kind, message = stop_verdict(root, "cursor", sf)
+        if kind != "block":
+            if message:
+                print(message, file=sys.stderr)
+            return code
+        print(f"excalibur: resuming chat {chat}, its changes are not verified", file=sys.stderr)
+        code = subprocess.run(["cursor-agent", *keep, "--resume", chat, message], env=env).returncode
+    return code
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="excalibur", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("run")
+    p.add_argument("--timeout", type=int, default=1800)
+    p.add_argument("--force", action="store_true", help="check again even when these exact files already passed")
+    p.set_defaults(fn=cmd_run)
+    sub.add_parser("check").set_defaults(fn=cmd_check)
+    p = sub.add_parser("waive")
+    p.add_argument("reason")
+    p.set_defaults(fn=cmd_waive)
+    p = sub.add_parser("seen", help="record that the changed screens were looked at")
+    p.add_argument("shots", nargs="*", help="screenshots taken after the last edit")
+    p.add_argument("--phone", action="store_true", help="the screenshots are at phone size")
+    p.add_argument("--not", dest="reason", help="why no screen could be opened here")
+    p.set_defaults(fn=cmd_seen)
+    p = sub.add_parser("shot", help="take screenshots with a headless browser and record the look")
+    p.add_argument("targets", nargs="+", help="a URL, or a file such as index.html")
+    p.add_argument("--width", type=int, action="append", help="a width in pixels (repeatable)")
+    p.set_defaults(fn=cmd_shot)
+    p = sub.add_parser("hook")
+    p.add_argument("agent", choices=["claude", "codex", "cursor", "antigravity"])
+    p.add_argument("event", choices=["session-start", "prompt", "stop", "session-end"])
+    p.set_defaults(fn=cmd_hook)
+    p = sub.add_parser("cursor", help="run cursor-agent and block its unverified finish by resuming the chat")
+    p.add_argument("argv", nargs=argparse.REMAINDER)
+    p.set_defaults(fn=cmd_cursor)
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["cursor"]:  # argparse refuses options it does not know even in a remainder, so they go through as is
+        return cmd_cursor(argparse.Namespace(argv=argv[1:]))
+    args = ap.parse_args(argv)
+    try:
+        return args.fn(args)
+    except KeyboardInterrupt as stop:
+        print(f"excalibur: stopped ({stop or 'interrupted'}), no result recorded", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,333 @@
+{
+ "about": "Each class is a correction the user keeps making. patterns find it in the user's own messages (English and French). enforced_by says what stops it today, from the strongest layer down (check, hook, prose). lorekeeper reports the classes still enforced only by prose as the next levers to build. A class with after patterns counts a message only when the agent's words just before it match one of them. Matching is a heuristic. Read the examples before acting on a count.",
+ "classes": [
+  {
+   "id": "false-done",
+   "title": "Claimed done, but nothing changed for the user",
+   "patterns": [
+    "\\byou did nothing\\b",
+    "\\bnothing (has )?changed\\b",
+    "\\bi saw no change",
+    "\\bno changes?\\b.{0,30}\\b(see|saw)\\b",
+    "\\bnot fixed\\b",
+    "\\bstill\\b.{0,40}\\b(not|n'?t|broken|same|persist\\w*|fail\\w*)\\b",
+    "\\bpersisting problem\\b",
+    "\\btoujours pas\\b",
+    "\\btoujours le m[êe]me\\b",
+    "rien n'?a chang",
+    "\\byou said (it|there|that)\\b",
+    "\\btu as dit\\b",
+    "\\bno you did not\\b",
+    "\\bit is still\\b",
+    "\\bc'?est toujours\\b"
+   ],
+   "after": [
+    "\\b(done|fixed|verified|merged|implemented|resolved|completed?|shipped|deployed|pushed|landed)\\b",
+    "\\b(now|should) (works?|shows?|uses?|returns?|handles?|appears?|opens?|saves?|detects?|be)\\b",
+    "\\b(works?|working|passe[sd]|passing) (now|again|correctly|as expected)\\b",
+    "\\b(tests?|checks?|ci|build) (all )?(pass|passed|passes|green|ok)\\b",
+    "\\bexcalibur: verified\\b",
+    "\\b(try|test) (it|again|that|this)\\b",
+    "\\btell me\\b",
+    "\\byou can (now )?(test|try|log ?in|open|use|see|check)\\b",
+    "\\b(restart|reload|refresh|relaunch)\\b",
+    "\\b(termin[ée]e?s?|corrig[ée]e?s?|r[ée]solue?s?|c'est fait|est en place|d[ée]ploy[ée]e?s?|fusionn[ée]e?s?)\\b",
+    "\\bfonctionne (maintenant|d[ée]sormais)\\b",
+    "\\b(vous pouvez|tu peux) (maintenant )?(tester|essayer|voir)\\b"
+   ],
+   "enforced_by": [
+    {
+     "layer": "hook",
+     "by": "excalibur stop hook. The project's checks must pass on the exact files before the agent may finish"
+    },
+    {
+     "layer": "prose",
+     "by": "holy-oath and kings-word. A claim about the user's surface needs evidence from that surface"
+    }
+   ],
+   "note": "Counts only when the agent's message just before claimed done or handed the result over to test (after). A first bug report (\"X is not working\") is not a false done, and neither is the first message of a session."
+  },
+  {
+   "id": "stopped-early",
+   "title": "Stopped before the step the user asked for, or skipped a step",
+   "patterns": [
+    "\\bi said (to|you can|that)\\b",
+    "\\bj'?ai dit\\b",
+    "\\bi told you\\b",
+    "\\byou (forgot|skipped|missed)\\b",
+    "\\btu as oubli",
+    "\\bn'?oublie pas\\b",
+    "\\byou stopped\\b",
+    "\\bwhy did you stop\\b",
+    "\\bfix (the |these |those |all (the )?)?(gaps|limits|limitations)\\b",
+    "\\bgaps? (that )?you (mentioned|identified|listed|found)\\b",
+    "\\bcorrige[rz]? (les|ces) (lacunes|limites)\\b",
+    "\\bwhy (do you )?ask(ing)? (me )?(before|to|whether to|if you should) fix",
+    "\\bjust fix (it|them)\\b",
+    "\\bfix (it|them) (directly|yourself|without asking)\\b",
+    "\\bpourquoi (me )?demander\\b.{0,40}\\bcorrig",
+    "\\bwhy (is|are)\\b.{0,40}\\b(uncommitted|not (yet )?(committed|pushed))\\b",
+    "\\bso do (that|the) commit\\b",
+    "\\bwe can commit (it )?now\\b"
+   ],
+   "enforced_by": [
+    {
+     "layer": "hook",
+     "by": "regent stop hook advances through ready tasks while `regent queue start` is active (`regent.more`), and nudges once when verified files edited in this turn are left uncommitted on the user's own repository (`regent.ship`)"
+    },
+    {
+     "layer": "prose",
+     "by": "round-table copies the user's recipe word for word, and a skipped step needs skip: <reason>. journeys-end and one-quest-at-a-time. round-table Autonomy says gaps found are fixed in the task, and only accepted ones are named"
+    }
+   ]
+  },
+  {
+   "id": "unwanted-action",
+   "title": "Did something the user did not ask for",
+   "patterns": [
+    "\\bwhy did you (commit|add|push|delete|remove|create|change|include|put)\\b",
+    "\\bpourquoi (tu as|as-tu|avoir) ",
+    "\\b(don'?t|do not|never) (commit|push|include|add|touch)\\b",
+    "\\bne (pas|jamais) (commit|push|inclure|ajouter)",
+    "\\bi did(n'?t| not) ask\\b",
+    "\\bje (n'?ai|ne t'?ai) pas demand"
+   ],
+   "enforced_by": [
+    {
+     "layer": "check",
+     "by": "warden pre-commit hook refuses files in .majesty/never-commit (videos, screen recordings, screenshots, files over 10 MB). Built from this class"
+    },
+    {
+     "layer": "check",
+     "by": "new-realm adds personal files to .git/info/exclude, so they cannot be committed"
+    },
+    {
+     "layer": "prose",
+     "by": "round-table scope. Do only the task, and decide reversible calls but report them"
+    }
+   ]
+  },
+  {
+   "id": "attribution",
+   "title": "Added AI attribution to a commit or PR",
+   "patterns": [
+    "\\bco-?auth",
+    "\\bco-authored",
+    "\\bgenerated with\\b"
+   ],
+   "enforced_by": [
+    {
+     "layer": "check",
+     "by": "heraldry commit-msg hook strips it"
+    },
+    {
+     "layer": "hook",
+     "by": "heraldry pre-command hook refuses git commit and gh pr with it"
+    },
+    {
+     "layer": "check",
+     "by": "coronation turns off Claude Code's attribution setting"
+    }
+   ],
+   "suppresses": [
+    "unwanted-action"
+   ]
+  },
+  {
+   "id": "wrong-surface",
+   "title": "Judged the result on the wrong surface (desktop instead of phone, stale build)",
+   "patterns": [
+    "\\bon my (phone|iphone)\\b",
+    "\\bsur mon (t[ée]l[ée]phone|iphone)\\b",
+    "\\bi (do not|don'?t) see\\b",
+    "\\bje ne vois pas\\b",
+    "\\bi did not see the\\b",
+    "\\bhome screen\\b"
+   ],
+   "enforced_by": [
+    {
+     "layer": "prose",
+     "by": "kings-word and the ui-fix quest. Reproduce and prove on the user's own surface"
+    }
+   ],
+   "note": "excalibur seen says when no screenshot is at phone size, and that is a note, not a block. Whether the user opens the project on a phone, and whether the build they open is the fresh one, cannot be read from the files. So the class stays prose-only. The hook was widened to unnamed API keys and no-internet claims. That covers 4 of the 9 corrections on record, and the other 5 are facts given earlier in the conversation."
+  },
+  {
+   "id": "regression-ignored",
+   "title": "A drop in results went uninvestigated",
+   "patterns": [
+    "\\bregress",
+    "\\b(lost|perdu) \\d+",
+    "\\ba perdu\\b",
+    "\\bont baiss",
+    "\\b(dropped|went down)\\b",
+    "\\bsans r[ée]agir\\b"
+   ],
+   "enforced_by": [
+    {
+     "layer": "prose",
+     "by": "oracle and the data-or-llm-change quest. Diff a fixed cohort before and after, and explain every move"
+    }
+   ]
+  },
+  {
+   "id": "scope-drift",
+   "title": "Went beyond the assigned scope",
+   "patterns": [
+    "\\bon se limite\\b",
+    "\\bonly what (we|i) (asked|need)",
+    "\\bstay (in|within) (the )?scope\\b",
+    "\\bout of scope\\b",
+    "\\bpas (ce qui est |été )?demand",
+    "\\bhors (du )?(scope|p[ée]rim)"
+   ],
+   "enforced_by": [
+    {
+     "layer": "prose",
+     "by": "new-realm lists the user's own tasks only"
+    }
+   ]
+  },
+  {
+   "id": "narrow-fix",
+   "title": "Fixed or proposed a fix for the one reported case, not its class",
+   "patterns": [
+    "\\bth(in|i)[gk]s? (of |more )?broad(ly)?\\b",
+    "\\bhid(e|es|ing) (several|many|other)\\b.{0,20}\\bcases\\b",
+    "\\bother cases like (that|this|it)\\b",
+    "\\b(tests?|search|look|check) (more )?widely\\b",
+    "\\bsimilar cases\\b",
+    "\\bd'autres cas (semblables|similaires|pareils|comme)",
+    "\\bcas (semblables|similaires)\\b",
+    "\\bpenser (plus )?large\\b"
+   ],
+   "enforced_by": [
+    {
+     "layer": "prose",
+     "by": "the bug-fix and investigation quests. Widen the report to its class, count the failing cases, fix the shared causes"
+    }
+   ]
+  },
+  {
+   "id": "team-process",
+   "title": "Ignored the team's process (branches, drafts, merging, the tracker)",
+   "patterns": [
+    "\\bcontributing\\b",
+    "\\binstead of drafts?\\b",
+    "\\bnouvelle branche\\b",
+    "\\bpr distincte\\b",
+    "\\bi thought (that )?it was (said|written)\\b",
+    "\\b(said|written|stated) in the (repo |project )?docs\\b",
+    "\\bdo you (check|tick|mark)\\b.{0,30}\\b(todo|tracker|boxes)\\b"
+   ],
+   "enforced_by": [
+    {
+     "layer": "hook",
+     "by": "heraldry pre-command hook refuses a commit subject outside the format CONTRIBUTING gives, and a draft pull request when CONTRIBUTING does not ask for drafts. Built from this class"
+    },
+    {
+     "layer": "prose",
+     "by": "the open-pr quest follows CONTRIBUTING for branches and timing, and new-realm records who merges"
+    }
+   ]
+  },
+  {
+   "id": "had-access-already",
+   "title": "Said it lacked access, or asked for something the user had already given or set up",
+   "patterns": [
+    "\\b(but|mais)\\b.{0,60}\\b(is|are|was|est|sont) (already |d[ée]j[aà] )?(logged in|authenticated|configur(ed|[ée]e?s?|er)|wired( up)?|connect[ée]e?s?)\\b",
+    "\\balready (an? |the )?[\\w ]{0,30}(wired|configured|logged in|authenticated)\\b",
+    "\\byou have (the )?rights? to\\b",
+    "\\bdid tell you\\b",
+    "\\balready gave you\\b",
+    "\\bwere there from the (beginning|biginning|start)\\b",
+    "\\bil ne manque\\b.{0,40}\\brien\\b",
+    "\\barr[eê]te de vouloir\\b",
+    "\\byou know (these|this|that|the) (accounts?|credentials?|keys?|passwords?)\\b"
+   ],
+   "enforced_by": [
+    {
+     "layer": "prose",
+     "by": "the regent skill (test access before saying it is missing)"
+    }
+   ],
+   "note": "Found by lorekeeper discover. \"gh is authenticated\" inside a first request is information, not a correction, so that wording counts only after \"but\" or \"mais\". Replayed on the 9 corrections on record, the stop hook would have caught 1 (a key already in .env). The others were facts given earlier in the conversation, or a sandbox limit read as missing access, which no probe can test. So the class stays prose-only. The hook was widened to unnamed API keys and no-internet claims. That covers 4 of the 9 corrections on record, and the other 5 are facts given earlier in the conversation."
+  },
+  {
+   "id": "ci-cause-unread",
+   "title": "Named why a CI check failed, or how to fix it, without reading its log",
+   "patterns": [
+    "\\b(read|check|look at|open|see) the (ci |run |job |workflow |failed |error )?logs?\\b",
+    "\\bre-?run(ning)?\\b.{0,30}\\b(didn'?t|did not|won'?t|doesn'?t|does not) (fix|help|change|work)\\b",
+    "\\b(ci|check|build|pipeline|workflow|job)\\b.{0,20}\\bstill (red|failing|fails|failed|broken)\\b",
+    "\\bwhy (did|does|is) (the )?(ci|check|build|job|workflow|pipeline)\\b.{0,20}\\bfail",
+    "^\\W*[\\w-]+ (check|ci|job|workflow|run|pipeline) ?\\?\\W*$",
+    "\\b(lis|lire|regarde|v[ée]rifie)r? (les )?logs?\\b",
+    "\\b(la )?ci (est )?toujours (rouge|en [ée]chec)\\b"
+   ],
+   "after": [
+    "\\b(re-?run|rerun|re-?trigger|retrigger)\\w*\\b",
+    "\\b(ci|check|job|workflow|pipeline|build|action)s?\\b.{0,60}\\b(fail\\w*|red|error\\w*|broken)\\b",
+    "\\bfail\\w*\\b.{0,60}\\b(ci|check|job|workflow|pipeline|action)s?\\b",
+    "\\b(relancer|relance|[ée]choue|en [ée]chec)\\b"
+   ],
+   "enforced_by": [
+    {
+     "layer": "prose",
+     "by": "holy-oath. A claim needs the evidence it names, here the failed run's log (`gh run view RUN --log-failed`)"
+    }
+   ],
+   "note": "Seen once. The agent said a re-run would fix an advisory check, then that the check could not run, and read `gh run view --log-failed` only after the user asked \"advisory check ?\". Counts only after the agent spoke of a failing check or a re-run (after). If it comes back in 2 sessions, lorekeeper watch names it, and the lever is a stop hook that sends the agent back when it names a CI cause in a turn with no log read."
+  },
+  {
+   "id": "needless-text",
+   "title": "Added explanatory or internal text nobody needs, to user-facing copy or docs",
+   "patterns": [
+    "\\bunn+ecc?ess?ary (little )?(explanations?|texts?|wording|details?|comments?)\\b",
+    "\\blittle (wording|explanations?|texts?)\\b",
+    "\\bpas la peine de (pr[ée]ciser|dire|mentionner|expliquer)\\b",
+    "\\bavoid specifications?\\b",
+    "\\b(should|did) not talk about\\b",
+    "\\bnot (intended|directed|meant) (or directed )?for\\b",
+    "\\boriented for dev\\b",
+    "\\bwhat the hell does this\\b",
+    "\\btoo (wordy|verbose|much text)\\b"
+   ],
+   "enforced_by": [
+    {
+     "layer": "hook",
+     "by": "squire review checks the diff for needless-text before a pull request opens (enforced by heraldry.review)"
+    },
+    {
+     "layer": "prose",
+     "by": "clear-the-path. No decorative hints or jargon on what the user reads"
+    }
+   ],
+   "note": "Found by lorekeeper discover."
+  },
+  {
+   "id": "ui-not-looked-at",
+   "title": "Delivered a screen or generated output without looking at it",
+   "patterns": [
+    "\\bhave (you )?(looked|checked|verified|inspected)\\b.{0,30}\\bvisually\\b",
+    "\\byou visually (analy[sz]e|check|inspect|look)\\b",
+    "\\bcheck it to see how it looks\\b",
+    "\\bon mobile( screen)? too ?\\?",
+    "\\btools? to look at your work\\b",
+    "\\bhave (you )?verified that\\b",
+    "\\bdid you (even )?(look|open|see) (at )?(it|the (page|screen|result|output))\\b"
+   ],
+   "enforced_by": [
+    {
+     "layer": "hook",
+     "by": "excalibur stop hook blocks while a file that draws a screen changed and no screenshot newer than its last edit is recorded (excalibur seen). Built from this class"
+    },
+    {
+     "layer": "prose",
+     "by": "glamour and the ui-fix quest. Look at the real surface and its states"
+    }
+   ],
+   "note": "Found by lorekeeper discover. wrong-surface is about the wrong device or build. This one is about not looking at all."
+  }
+ ]
+}

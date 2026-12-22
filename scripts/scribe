@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+"""scribe check: the traceability rules of a scribe documentation suite.
+
+  scribe check [--root DIR]   exit 1 on any problem; nothing to check without docs/documentation-map.md
+
+Rules (from the swe-docs consistency rules, made mechanical):
+1. Each ID is defined once, in the document that owns it.
+   FR, BR, ERR in product/srs.md. INV, FRB, EXC in architecture/contract-invariants.md.
+   DEC in product/decision-register.md.
+2. Every referenced ID, DEC and ADR exists.
+3. Every INV appears in architecture/transition.md (its owner) and in
+   architecture/system-architecture.md (its enforcement point).
+4. Every FR group (an FR defined as a heading) appears in system-architecture.md.
+5. Every component named in transition.md ("### Name (owns: ...)") appears in system-architecture.md.
+6. Every relative link between docs resolves.
+7. Every doc under docs/ is reachable from documentation-map.md through links.
+
+Definitions are lines that start with the ID as a heading (### FR-030. Title),
+in bold (**INV-01. Title**, - **FR-031.** text), or in a table's first cell
+(| DEC-01 | ...). The older forms (**INV-01 — Title**, - **FR-031**: text) are read too.
+An ID may carry a project prefix (APP-DEC-001), and a reference without the
+prefix (DEC-001) is accepted when it matches exactly one prefixed ID.
+"""
+import argparse
+import re
+import sys
+from pathlib import Path
+from urllib.parse import unquote
+
+OWNERS = {
+    "FR": "product/srs.md", "BR": "product/srs.md", "ERR": "product/srs.md",
+    "INV": "architecture/contract-invariants.md", "FRB": "architecture/contract-invariants.md",
+    "EXC": "architecture/contract-invariants.md",
+    "DEC": "product/decision-register.md",
+}
+KINDS = "FRB|FR|BR|ERR|INV|EXC|DEC"  # longer names first, so FRB is not read as FR
+# An ID may carry a project prefix (APP-DEC-001). The whole token is the ID; the kind picks the owner.
+REF = re.compile(r"(?<![A-Za-z0-9-])((?:[A-Z][A-Z0-9]*-)?(" + KINDS + r")-\d+)\b")
+ADR_REF = re.compile(r"\bADR-(\d{4})\b")
+LINK = re.compile(r"\]\(([^)\s]+)\)")
+
+
+def definitions(text: str, kind: str):
+    """(id, line number, form) for each definition of a kind-NN ID; form is heading, bold or table."""
+    idre = rf"((?:[A-Z][A-Z0-9]*-)?{kind}-\d+)\b"
+    out = []
+    for n, line in enumerate(text.splitlines(), 1):
+        for form, pat in (("heading", rf"^#{{2,6}}\s+{idre}"), ("bold", rf"^\s*(?:[-*]\s+)?\*\*{idre}"),
+                          ("table", rf"^\|\s*{idre}")):
+            m = re.match(pat, line)
+            if m:
+                out.append((m.group(1), n, form))
+                break
+    return out
+
+
+def check(root: Path) -> list:
+    docs = root / "docs"
+    if not (docs / "documentation-map.md").is_file():
+        return None
+    files = {f.relative_to(docs).as_posix(): f.read_text(encoding="utf-8", errors="replace")
+             for f in sorted(docs.rglob("*.md"))}
+    problems = []
+
+    defined = {}  # id -> (line, form)
+    groups = set()
+    for kind, owner in OWNERS.items():
+        for id_, n, form in definitions(files.get(owner, ""), kind):
+            # A table may repeat an ID (a decision table, then a status table). Headings and bold may not.
+            if id_ in defined and "table" not in (form, defined[id_][1]):
+                problems.append(f"{id_} is defined twice in {owner} (lines {defined[id_][0]} and {n})")
+            defined.setdefault(id_, (n, form))
+            if kind == "FR" and form == "heading":
+                groups.add(id_)
+
+    for name, text in files.items():
+        for m in REF.finditer(text):
+            id_ = m.group(1)
+            # Shorthand for a prefixed ID (DEC-013 for APP-DEC-013) is fine when it matches exactly one.
+            if id_ not in defined and len([d for d in defined if d.endswith("-" + id_)]) == 1:
+                continue
+            if id_ not in defined:
+                owner = OWNERS[m.group(2)]
+                where = "" if owner in files else f" ({owner} does not exist)"
+                problems.append(f"{name} references {id_}, which is not defined in {owner}{where}")
+        for m in ADR_REF.finditer(text):
+            if not list((docs / "adr").glob(f"{m.group(1)}-*.md")):
+                problems.append(f"{name} references {m.group(0)}, but docs/adr/{m.group(1)}-*.md does not exist")
+
+    transition = files.get("architecture/transition.md")
+    architecture = files.get("architecture/system-architecture.md")
+    invariants = sorted(i for i in defined if re.search(r"(^|-)INV-\d+$", i))
+    if invariants and transition is None:
+        problems.append("invariants exist but architecture/transition.md does not")
+    if invariants and architecture is None:
+        problems.append("invariants exist but architecture/system-architecture.md does not")
+    for inv in invariants:
+        if transition is not None and not re.search(rf"\b{inv}\b", transition):
+            problems.append(f"{inv} has no owner in architecture/transition.md")
+        if architecture is not None and not re.search(rf"\b{inv}\b", architecture):
+            problems.append(f"{inv} has no enforcement point in architecture/system-architecture.md")
+    if architecture is not None:
+        for fr in sorted(groups):
+            if not re.search(rf"\b{fr}\b", architecture):
+                problems.append(f"{fr} is not in the traceability matrix of architecture/system-architecture.md")
+        for comp in re.findall(r"^#{2,4}\s+(.+?)\s*\(owns:", transition or "", re.M):
+            if comp not in architecture:
+                problems.append(f"component \"{comp}\" from transition.md is not in system-architecture.md")
+
+    reachable, todo = set(), ["documentation-map.md"]
+    while todo:
+        name = todo.pop()
+        if name in reachable:
+            continue
+        reachable.add(name)
+        base = (docs / name).parent
+        for target in LINK.findall(files.get(name, "")):
+            if re.match(r"^[a-z]+:|^#", target):
+                continue
+            path = (base / unquote(target.split("#")[0])).resolve()
+            if not path.exists():
+                problems.append(f"{name} links to {target}, which does not exist")
+                continue
+            try:
+                rel = path.relative_to(docs.resolve()).as_posix()
+            except ValueError:
+                continue
+            if rel in files:
+                todo.append(rel)
+    for name in files:
+        if name not in reachable:
+            problems.append(f"{name} is not reachable from documentation-map.md")
+    return problems
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="scribe", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("check")
+    p.add_argument("--root", default=".")
+    args = ap.parse_args(argv)
+    root = Path(args.root).resolve()
+    problems = check(root)
+    if problems is None:
+        print("scribe: no docs/documentation-map.md, nothing to check")
+        return 0
+    for p in problems:
+        print(f"  {p}")
+    print(f"scribe: {len(problems)} problem(s)" if problems else "scribe: ok")
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

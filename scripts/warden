@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""warden: refuse commits of files the user never wants in the repository.
+
+Built from lore. The user corrected agents for committing screenshots,
+screen recordings, videos and working notes. A git pre-commit hook now
+refuses them, whichever agent or person commits.
+
+  warden check              exit 1 and list staged files that .majesty/never-commit forbids
+  warden init               write .majesty/never-commit with the defaults below, if it is missing
+  warden git-hook [--force] install the pre-commit hook in the current repository
+
+.majesty/never-commit has one pattern per line. A pattern ending in / matches
+a folder at any depth, and any other pattern matches the path or the file
+name. A line "max-size 10MB" sets the size limit. Without the file, the
+defaults apply. To commit such a file anyway, the user edits the list.
+"""
+import argparse
+import fnmatch
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import realms as R  # noqa: E402
+
+DEFAULTS = """# Files never to commit (majesty warden). One pattern per line.
+# A pattern ending in / matches a folder at any depth. Others match the path or the file name.
+max-size 10MB
+*.mp4
+*.mov
+*.webm
+*.mkv
+*.avi
+screenshots/
+screen-recordings/
+Screenshot*
+Screen Shot*
+Capture d'écran*
+"""
+HOOK_MARK = "warden check"
+GIT_HOOK = """#!/bin/sh
+# Installed by majesty (warden): refuse files the user never wants committed.
+if command -v warden >/dev/null 2>&1; then warden check || exit 1; fi
+"""
+UNITS = {"KB": 1024, "MB": 1024 ** 2, "GB": 1024 ** 3}
+
+
+def git(*args):
+    p = subprocess.run(["git", *args], capture_output=True, text=True)
+    return p.stdout if p.returncode == 0 else None
+
+
+def rules(root: Path):
+    f = root / ".majesty" / "never-commit"
+    text = f.read_text(errors="replace") if f.is_file() else DEFAULTS
+    patterns, max_size = [], None
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        m = re.match(r"max-size\s+(\d+)\s*(KB|MB|GB)$", line, re.I)
+        if m:
+            max_size = int(m.group(1)) * UNITS[m.group(2).upper()]
+        else:
+            patterns.append(line)
+    return patterns, max_size
+
+
+def forbidden(path: str, patterns: list):
+    name = path.rsplit("/", 1)[-1]
+    for pat in patterns:
+        if pat.endswith("/"):
+            if f"/{pat}" in f"/{path}":
+                return pat
+        elif fnmatch.fnmatch(path, pat) or fnmatch.fnmatch(name, pat):
+            return pat
+    return None
+
+
+def cmd_check(args) -> int:
+    top = git("rev-parse", "--show-toplevel")
+    if top is None:
+        print("warden: not a git repository")
+        return 1
+    root = Path(top.strip())
+    patterns, max_size = rules(root)
+    staged = [p for p in (git("diff", "--cached", "--name-only", "--diff-filter=AM", "-z") or "").split("\0") if p]
+    problems = []
+    for path in staged:
+        pat = forbidden(path, patterns)
+        if pat:
+            problems.append(f"{path} (matches {pat})")
+            continue
+        size = git("cat-file", "-s", f":{path}")
+        if max_size and size and int(size) > max_size:
+            problems.append(f"{path} ({int(size) // 1024 // 1024} MB, over the {max_size // 1024 // 1024} MB limit)")
+    if problems:
+        print("warden: these files are on the never-commit list:")
+        for p in problems:
+            print(f"  {p}")
+        print("Unstage them (git restore --staged <path>). Only the user changes .majesty/never-commit.")
+        R.log_event(root, "git", "block", problems[0][:120], rule="warden.never-commit")
+        return 1
+    return 0
+
+
+def cmd_init(args) -> int:
+    top = git("rev-parse", "--show-toplevel")
+    root = Path(top.strip()) if top else Path.cwd()
+    f = root / ".majesty" / "never-commit"
+    if f.exists():
+        print("warden: .majesty/never-commit already exists")
+        return 0
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(DEFAULTS)
+    print("warden: wrote .majesty/never-commit (videos, screen recordings, screenshots, files over 10 MB)")
+    return 0
+
+
+def cmd_git_hook(args) -> int:
+    if git("rev-parse", "--git-dir") is None:
+        print("warden: not a git repository")
+        return 1
+    hooks_path = (git("config", "core.hooksPath") or "").strip()
+    if hooks_path:
+        print(f"warden: hooks live in {hooks_path} (core.hooksPath). Add this line to its pre-commit hook: warden check")
+        return 1
+    hook = Path(git("rev-parse", "--git-path", "hooks/pre-commit").strip())
+    if hook.exists() and HOOK_MARK not in hook.read_text(errors="replace") and not args.force:
+        print(f"warden: {hook} already exists. Add this line to it: warden check")
+        return 1
+    hook.parent.mkdir(parents=True, exist_ok=True)
+    hook.write_text(GIT_HOOK)
+    hook.chmod(0o755)
+    print(f"warden: pre-commit hook installed ({hook})")
+    return 0
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="warden", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("check").set_defaults(fn=cmd_check)
+    sub.add_parser("init").set_defaults(fn=cmd_init)
+    p = sub.add_parser("git-hook")
+    p.add_argument("--force", action="store_true")
+    p.set_defaults(fn=cmd_git_hook)
+    args = ap.parse_args(argv)
+    return args.fn(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
